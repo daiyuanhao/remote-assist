@@ -1,12 +1,126 @@
 # Remote Assist
 
-一键让 Windows / Mac 开启只认协助者密钥的 SSH，供远程排障使用；4 小时后自动关闭，关闭时恢复开启前的状态。
+远程排障用的一次性 SSH 通道。被协助的人在自己的 Windows 或 Mac 上复制粘贴一条命令，电脑就开启一个**只认协助者密钥**的 SSH；协助者（以及 TA 的 AI 助手）通过 SSH 诊断和修复，用完一键关闭，忘了关也会在 4 小时后自动关闭。
 
-- 引导页（给被协助的人）：https://daiyuanhao.github.io/remote-assist/
-- `docs/`：引导页和开启、关闭、跨网络隧道脚本（GitHub Pages 发布这个目录）
-- `scripts/ra`：协助者一侧的工具：校验并固定主机指纹、执行命令、诊断包、传文件、延长或远程关闭、会话日志
-- `scripts/diag/`：只读诊断包（overview / network / disk / printer / slow / update）
-- `scripts/selftest`：本机临时 sshd 上的自测
-- `SKILL.md`：给 AI 助手的使用说明
+适合和 ToDesk、向日葵、UU 远程这类远控软件配合：远控负责看屏幕，SSH 负责让 AI 直接执行命令、读日志、传文件。
 
-安全边界：开启期间 SSH 密码登录关闭，只有 `remote-assist` 注释的那把公钥能登录；跨网络隧道只转发加密的 SSH 流量，协助者必须校验对方回传的主机指纹。
+- 引导页（发给被协助的人）：https://daiyuanhao.github.io/remote-assist/
+- 支持：Windows 10/11（使用系统自带的 OpenSSH）；macOS 需要支持 `/etc/ssh/sshd_config.d`，太老的版本开启脚本会直接提示不支持
+
+## 工作方式
+
+```
+被协助的人                                   协助者
+──────────                                   ──────
+打开引导页，复制「开启」命令运行
+  ├─ 开启 SSH 服务，关闭密码登录
+  ├─ 写入协助者公钥（注释 remote-assist）
+  ├─ 记下 SSH 原来是否在用
+  └─ 安排 4 小时后自动关闭
+回传 user / host / fingerprint  ───────────▶  ra check user@host SHA256:...
+                                               ├─ 校验并锁定主机指纹
+                                               └─ 识别 Windows / macOS
+                                             ra diag / run / push / pull ...
+                                             ra off（或对方运行「关闭」命令）
+  ├─ 删除公钥，恢复密码登录设置
+  └─ SSH 恢复成开启前的状态
+```
+
+不在同一个网络时，引导页上的「跨网络」命令会在开启 SSH 之后再通过 [Pinggy](https://pinggy.io) 打一条 TCP 隧道，回传的 host 形如 `xxx.run.pinggy-free.link:34695`。隧道只转发加密的 SSH 流量，端到端校验仍然靠主机指纹。
+
+## 快速开始（协助者）
+
+1. 把引导页链接发给对方，说明会开启远程命令通道、用完会关闭，征得同意。
+2. 对方按页面操作：
+   - Windows：<kbd>Win</kbd>+<kbd>R</kbd> 粘贴，<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd> 以管理员身份运行。
+   - Mac：打开「终端」粘贴回车，输入一次开机密码。
+3. 对方回传三行信息后：
+
+   ```bash
+   ra check alice@192.168.1.23 SHA256:xxxxxxxx   # 指纹不一致会拒绝连接
+   ra diag alice@192.168.1.23 overview           # 先看系统概况
+   ra run  alice@192.168.1.23 'Get-Printer'      # 执行任意命令
+   ra off  alice@192.168.1.23                    # 用完关闭
+   ```
+
+`ra` 在 `scripts/ra`，建议链接到 PATH：`ln -s "$PWD/scripts/ra" /usr/local/bin/ra`。
+
+## `ra` 命令
+
+目标写作 `user@host`，走隧道时加端口 `user@host:port`。
+
+| 命令 | 作用 |
+| --- | --- |
+| `ra check <t> [SHA256:fp]` | 校验指纹并锁定，测试密钥登录，显示系统和自动关闭时间。之后的命令都要求先 check |
+| `ra run <t> [命令]` | 执行命令或标准输入里的脚本；Windows 用 PowerShell，Mac 用 bash |
+| `ra ps` / `ra sh <t> [命令]` | 强制用 PowerShell / bash |
+| `ra diag <t> [主题]` | 只读诊断包；不带主题列出全部 |
+| `ra push <t> <本地> [远端]` | 上传文件或文件夹（默认放到对方主目录） |
+| `ra pull <t> <远端> [本地]` | 下载文件或文件夹（Windows 路径用正斜杠，如 `C:/Windows/INF/setupapi.dev.log`） |
+| `ra shell <t>` | 交互式会话 |
+| `ra status <t>` | SSH、隧道和自动关闭状态 |
+| `ra extend <t> [小时]` | 把自动关闭推后到从现在起 N 小时（1–12，仅 Windows） |
+| `ra off <t>` | 远程关闭，连接随之断开 |
+| `ra log <t>` | 会话日志位置；每次 run / diag / push / pull 都有记录 |
+| `ra forget <t>` | 清除已锁定的主机指纹 |
+
+PowerShell 输出统一为 UTF-8，中文不乱码；脚本大小不限（大脚本会上传成文件再执行）。
+
+环境变量：`RA_KEY`（私钥，默认 `~/.ssh/id_rsa`）、`RA_HOME`（指纹、日志目录，默认 `~/.cache/remote-assist`）。
+
+### 诊断包
+
+| 主题 | Windows | Mac |
+| --- | --- | --- |
+| `overview` | 系统版本、运行时长、CPU/内存、磁盘、待重启、占用最高的进程、24 小时内的错误事件 | 系统版本、内存压力、交换区、磁盘、占用最高的进程、近 3 天崩溃报告 |
+| `network` | 网卡、IP/网关/DNS、代理、ping / DNS / HTTPS 连通性 | 同左 |
+| `disk` | 卷和物理磁盘健康、临时文件和更新缓存、用户目录大文件夹 | 卷、本地快照、主目录和缓存大文件夹 |
+| `printer` | 打印后台服务、打印机、队列、驱动、USB 设备、PrintService 日志 | CUPS 队列、设备地址、USB 打印机、CUPS 错误日志 |
+| `slow` | CPU/内存/磁盘压力采样、CPU 占用最高的进程、启动项、Defender、电源计划 | 负载、内存压力、CPU/内存占用最高的进程、温控、Spotlight、启动项 |
+| `update` | Windows Update 服务、最近安装的更新、失败记录 | — |
+
+诊断包都在 `scripts/diag/{win,mac}/`，第一行注释就是主题说明，加一个文件就多一个主题。
+
+## 安全设计
+
+- **只认一把密钥**：开启期间 SSH 密码登录和键盘交互登录都关闭，只接受注释为 `remote-assist` 的那把公钥。
+- **主机指纹必须核对**：`ra check` 用对方屏幕上显示的指纹校验主机密钥，通过后锁定在 `~/.cache/remote-assist/known_hosts`；之后密钥一旦变化就拒绝连接。不写入 `~/.ssh/known_hosts`，复用的局域网 IP 或隧道地址不会和旧记录冲突。
+- **自动关闭**：默认 4 小时。Windows 用 SYSTEM 计划任务（用电池时也运行，错过时间会在醒来或开机后补跑）；Mac 用 launchd 每分钟和开机时检查截止时间。
+- **Mac 上协助者无法延长**：协助者只能把关闭时间提前（`ra off`），延长需要对方重新运行开启命令。
+- **恢复原状**：关闭时删除公钥和配置；对方原本就在用 SSH / 远程登录的，服务保持开启；原本没在用的，停止服务并恢复原来的启动方式。
+- **隧道有前提**：SSH 没开启、密码登录没关闭或没有自动关闭任务时，隧道脚本拒绝运行；关闭和自动关闭会一并结束隧道。隧道使用一次性密钥连接 Pinggy，不会用到对方自己的密钥。
+
+## 限制与注意
+
+- Mac 的 SSH 会话默认没有「完全磁盘访问权限」，读 `~/Library/Mail` 等受保护目录会被拒绝；需要时请对方在「系统设置 → 通用 → 共享 → 远程登录」里临时打开「允许远程用户完全磁盘访问」。
+- Mac 上需要 sudo 的操作无法远程完成（没有密码），要把命令交给对方在终端执行。
+- Windows 以另一个管理员账号提权时（标准用户输入管理员密码），登录名是那个管理员账号，开启脚本会给出提示。
+- Pinggy 免费隧道 60 分钟断开一次，自动重连后地址会变，需要对方重新发送，再 `ra check` 一次。
+- 协助者本机如果开着 Clash 等 TUN 模式代理，局域网 IP 可能被代理接管，表现为端口能连上但 SSH 立刻断开；走隧道地址不受影响。
+
+## 目录结构
+
+```
+docs/                 GitHub Pages 发布的内容
+  index.html          引导页（自动识别 Windows / Mac）
+  win/                enable.ps1  disable.ps1  tunnel.ps1
+  mac/                enable.sh   disable.sh   tunnel.sh
+scripts/
+  ra                  协助者一侧的命令行工具
+  diag/               只读诊断包
+  selftest            自测
+  publish             推送并等待线上生效
+SKILL.md              给 AI 助手（Claude Code / Codex / Cursor）的使用说明
+```
+
+## 开发
+
+```bash
+scripts/selftest    # 检查全部脚本，并在本机临时 sshd 上跑一遍 ra
+scripts/publish     # 推送到 GitHub，等到线上脚本与本地一致
+```
+
+- `selftest` 需要 `shellcheck`；有 `pwsh`（或用 `PWSH=` 指定路径）时还会做 PowerShell 语法检查并测试 `ra ps`。临时 sshd 以当前用户运行、只监听 127.0.0.1，测完即删。
+- 开启、关闭、隧道脚本会修改系统设置，只能在真机上验证。
+- `docs/` 下的脚本输出保持纯 ASCII：Windows PowerShell 5.1 的 `irm` 遇到没有声明字符集的文本可能按错误编码解码。
+- 换协助者密钥时，同时修改 `docs/win/enable.ps1` 和 `docs/mac/enable.sh` 里的公钥，注释保持 `remote-assist`。
