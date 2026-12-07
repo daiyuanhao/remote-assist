@@ -11,6 +11,8 @@ git push -q origin main
 src=$(gh api "repos/$REPO/pages" --jq '.source.path' 2>/dev/null || true)
 if [ -z "$src" ]; then gh api -X POST "repos/$REPO/pages" -f 'source[branch]=main' -f 'source[path]=/docs' >/dev/null
 elif [ "$src" != /docs ]; then gh api -X PUT "repos/$REPO/pages" -f 'source[branch]=main' -f 'source[path]=/docs' >/dev/null; fi
+# A push right before a source switch builds the old path; always ask for a fresh build.
+gh api -X POST "repos/$REPO/pages/builds" >/dev/null 2>&1 || true
 echo "waiting for Pages..."
 for _ in $(seq 1 40); do
   ok=1
