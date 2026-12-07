@@ -1,0 +1,15 @@
+#!/bin/bash
+# Publish site/ to GitHub Pages: repo daiyuanhao/remote-assist, branch main, root.
+set -euo pipefail
+REPO=daiyuanhao/remote-assist
+SITE="$(cd "$(dirname "$0")/../site" && pwd)"
+WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+
+gh repo view "$REPO" >/dev/null 2>&1 || gh repo create "$REPO" --public --description "Remote Assist: one-click SSH for remote troubleshooting"
+cp -R "$SITE"/. "$WORK"/ && touch "$WORK/.nojekyll"
+cd "$WORK"
+git init -q -b main && git add -A
+git -c user.name=dyh -c user.email=noreply@users.noreply.github.com commit -qm "publish site"
+git push -qf "https://github.com/$REPO.git" main
+gh api "repos/$REPO/pages" >/dev/null 2>&1 || gh api -X POST "repos/$REPO/pages" -f "source[branch]=main" -f "source[path]=/" >/dev/null
+echo "https://${REPO%%/*}.github.io/${REPO##*/}/"
