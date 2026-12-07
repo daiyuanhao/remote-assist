@@ -1,15 +1,23 @@
 #!/bin/bash
-# Publish site/ to GitHub Pages: repo daiyuanhao/remote-assist, branch main, root.
+# Publish: push this skill's git repo to daiyuanhao/remote-assist; GitHub Pages serves docs/.
+# Then wait until the live scripts match the local ones.
 set -euo pipefail
 REPO=daiyuanhao/remote-assist
-SITE="$(cd "$(dirname "$0")/../site" && pwd)"
-WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
-
-gh repo view "$REPO" >/dev/null 2>&1 || gh repo create "$REPO" --public --description "Remote Assist: one-click SSH for remote troubleshooting"
-cp -R "$SITE"/. "$WORK"/ && touch "$WORK/.nojekyll"
-cd "$WORK"
-git init -q -b main && git add -A
-git -c user.name=dyh -c user.email=noreply@users.noreply.github.com commit -qm "publish site"
-git push -qf "https://github.com/$REPO.git" main
-gh api "repos/$REPO/pages" >/dev/null 2>&1 || gh api -X POST "repos/$REPO/pages" -f "source[branch]=main" -f "source[path]=/" >/dev/null
-echo "https://${REPO%%/*}.github.io/${REPO##*/}/"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+URL="https://${REPO%%/*}.github.io/${REPO##*/}"
+cd "$ROOT"
+[ -z "$(git status --porcelain)" ] || { echo "uncommitted changes; commit first"; git status --short; exit 1; }
+git push -q origin main
+src=$(gh api "repos/$REPO/pages" --jq '.source.path' 2>/dev/null || true)
+if [ -z "$src" ]; then gh api -X POST "repos/$REPO/pages" -f 'source[branch]=main' -f 'source[path]=/docs' >/dev/null
+elif [ "$src" != /docs ]; then gh api -X PUT "repos/$REPO/pages" -f 'source[branch]=main' -f 'source[path]=/docs' >/dev/null; fi
+echo "waiting for Pages..."
+for _ in $(seq 1 40); do
+  ok=1
+  for f in win/enable.ps1 win/disable.ps1 win/tunnel.ps1 mac/enable.sh mac/disable.sh mac/tunnel.sh index.html; do
+    curl -fsS -H 'Cache-Control: no-cache' "$URL/$f?$RANDOM" 2>/dev/null | cmp -s - "docs/$f" || { ok=0; break; }
+  done
+  [ "$ok" = 1 ] && { echo "live: $URL/"; exit 0; }
+  sleep 15
+done
+echo "Pages did not update within 10 minutes; check https://github.com/$REPO/actions"; exit 1

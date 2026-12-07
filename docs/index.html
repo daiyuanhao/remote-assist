@@ -27,6 +27,7 @@
   .off { border-style:dashed; }
   .off h2 { color:var(--muted); }
   .note { color:var(--muted); font-size:13px; margin:12px 0 0; }
+  .faq p { margin:0 0 8px; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -50,7 +51,7 @@
         <li>窗口出现绿色 <b>Remote Assist SSH is ON</b>，把 user、host、fingerprint 三行发给协助你的人。</li>
       </ol>
       <div class="cmd"><code class="line" data-cmd="win-enable"></code><button class="copy">复制</button></div>
-      <p class="note">第一次会安装 Windows 自带的 OpenSSH 服务，可能要几分钟。</p>
+      <p class="note">第一次会安装 Windows 自带的 OpenSSH 服务，可能要几分钟。如果提示 Not running as administrator：右键「开始」按钮 →「终端(管理员)」或「Windows PowerShell(管理员)」，粘贴后回车。</p>
     </div>
     <div class="card">
       <h2>不在同一个网络时（跨网络）</h2>
@@ -60,7 +61,7 @@
     </div>
     <div class="card off">
       <h2>用完后关闭</h2>
-      <p>同样 <kbd>Win</kbd> + <kbd>R</kbd> → 粘贴 → <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Enter</kbd>。会删除密钥、恢复密码登录设置、停止并禁用 SSH 服务、移除防火墙规则和自动关闭任务。</p>
+      <p>同样 <kbd>Win</kbd> + <kbd>R</kbd> → 粘贴 → <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Enter</kbd>。会删除密钥、恢复密码登录设置、移除防火墙规则和自动关闭任务，并把 SSH 服务恢复成开启前的状态（原本没在用就停止并禁用）。</p>
       <div class="cmd"><code class="line" data-cmd="win-disable"></code><button class="copy">复制</button></div>
     </div>
   </section>
@@ -85,10 +86,17 @@
     </div>
     <div class="card off">
       <h2>用完后关闭</h2>
-      <p>在终端粘贴回车，会删除密钥、恢复密码登录设置、关闭「远程登录」和自动关闭任务。</p>
+      <p>在终端粘贴回车，会删除密钥、恢复密码登录设置、移除自动关闭任务，并把「远程登录」恢复成开启前的状态（原本没开就关闭）。</p>
       <div class="cmd"><code class="line" data-cmd="mac-disable"></code><button class="copy">复制</button></div>
     </div>
   </section>
+
+  <div class="card faq">
+    <h2>常见问题</h2>
+    <p><b>对方能做什么？</b>能以你的账号在这台电脑上执行命令，用来查看配置、日志并修复问题。删除文件、重启服务、修改系统设置或重启电脑前，协助者会先征得你同意。</p>
+    <p><b>会一直开着吗？</b>不会。4 小时后自动关闭；电脑在那个时间睡眠或关机，也会在醒来或开机后立刻关闭。你随时可以运行「关闭」命令提前结束。</p>
+    <p><b>别人能借此登录吗？</b>不能。只有协助者那一把密钥能登录，密码登录在开启期间是关闭的。</p>
+  </div>
 
 </main>
 <script>

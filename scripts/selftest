@@ -1,0 +1,80 @@
+#!/bin/bash
+# Self-test for the helper side: lint every script, then drive `ra` against a
+# throwaway sshd (this user, 127.0.0.1 only, own host and client keys) and check
+# pinning, refusal of a changed host key, run/sh/ps, diag, push/pull and the log.
+# Needs shellcheck; pwsh (or PWSH=/path/to/pwsh) for PowerShell parsing and `ra ps`.
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+RA="$ROOT/scripts/ra"
+PWSH="${PWSH:-$(command -v pwsh || true)}"
+W="$(mktemp -d)"; PID=
+cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null; rm -rf "$W"; }
+trap cleanup EXIT
+fails=0
+t() { local name="$1"; shift; if "$@" >"$W/out" 2>&1; then echo "  ok    $name"; else echo "  FAIL  $name"; sed 's/^/        /' "$W/out" | tail -8; fails=$((fails + 1)); fi; }
+has() { grep -q -- "$1" "$W/res"; }
+
+echo "lint"
+t "shellcheck" shellcheck -S warning "$ROOT"/scripts/{ra,publish,selftest} "$ROOT"/docs/mac/*.sh
+t "shellcheck diag" shellcheck -s bash -S warning "$ROOT"/scripts/diag/mac/*.sh
+t "published scripts are ASCII" bash -c "! LC_ALL=C grep -n '[^[:print:][:space:]]' '$ROOT'/docs/win/*.ps1 '$ROOT'/docs/mac/*.sh"
+if [ -n "$PWSH" ]; then
+  cat > "$W/parse.ps1" <<'PS'
+$bad = 0
+foreach ($f in $args) { $t = $null; $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$t, [ref]$e); foreach ($x in $e) { $bad = 1; "${f}:$($x.Extent.StartLineNumber): $($x.Message)" } }
+exit $bad
+PS
+  t "PowerShell parse" "$PWSH" -NoProfile -File "$W/parse.ps1" "$ROOT"/docs/win/*.ps1 "$ROOT"/scripts/diag/win/*.ps1
+else echo "  skip  PowerShell parse (no pwsh)"; fi
+
+echo "ra against a local sshd"
+port=$(( 20000 + RANDOM % 20000 ))
+mkdir -p "$W/bin"
+ssh-keygen -q -t ed25519 -N '' -f "$W/hostkey"
+ssh-keygen -q -t ed25519 -N '' -C remote-assist -f "$W/clientkey"
+cp "$W/clientkey.pub" "$W/authorized_keys"
+[ -n "$PWSH" ] && ln -s "$PWSH" "$W/bin/powershell"
+cat > "$W/cfg" <<CFG
+Port $port
+ListenAddress 127.0.0.1
+HostKey $W/hostkey
+AuthorizedKeysFile $W/authorized_keys
+PidFile $W/pid
+UsePAM no
+StrictModes no
+PasswordAuthentication no
+SetEnv PATH=$W/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Subsystem sftp /usr/libexec/sftp-server
+CFG
+/usr/sbin/sshd -D -e -f "$W/cfg" 2>"$W/sshd.log" & PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do nc -z 127.0.0.1 "$port" 2>/dev/null && break; sleep 0.3; done
+export RA_HOME="$W/ra" RA_KEY="$W/clientkey"
+T="$(id -un)@127.0.0.1:$port"
+FP=$(ssh-keygen -lf "$W/hostkey.pub" | awk '{print $2}')
+
+t "refuses before check"      bash -c "! '$RA' run $T true"
+t "refuses wrong fingerprint" bash -c "! '$RA' check $T SHA256:wrong"
+t "check pins fingerprint"    "$RA" check "$T" "$FP"
+t "detects macOS"             grep -qx macOS "$RA_HOME/os/127.0.0.1_$port"
+t "run passes exit code"      bash -c "'$RA' run $T 'exit 7'; [ \$? = 7 ]"
+"$RA" sh "$T" <<<'echo "中文 $((6*7))"' >"$W/res" 2>&1; t "sh stdin + UTF-8" has '中文 42'
+if [ -n "$PWSH" ]; then
+  "$RA" ps "$T" 'Write-Output "ps $(1+1) 中文"' >"$W/res" 2>&1; t "ps inline (EncodedCommand)" has 'ps 2 中文'
+else echo "  skip  ps (no pwsh)"; fi
+"$RA" diag "$T" >"$W/res" 2>&1; t "diag lists topics" has overview
+"$RA" diag "$T" network >"$W/res" 2>&1; t "diag network runs" has '== Tests'
+echo payload > "$W/f.txt"
+t "push"                      "$RA" push "$T" "$W/f.txt" "$W/pushed.txt"
+t "pull"                      "$RA" pull "$T" "$W/pushed.txt" "$W/pulled.txt"
+t "round trip content"        grep -qx payload "$W/pulled.txt"
+t "log records commands"      bash -c "[ \$(grep -c '^=== ' \"\$('$RA' log $T | head -1)\") -ge 5 ]"
+
+kill "$PID"; wait "$PID" 2>/dev/null
+rm -f "$W/hostkey" "$W/hostkey.pub"; ssh-keygen -q -t ed25519 -N '' -f "$W/hostkey"
+/usr/sbin/sshd -D -e -f "$W/cfg" 2>>"$W/sshd.log" & PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do nc -z 127.0.0.1 "$port" 2>/dev/null && break; sleep 0.3; done
+t "refuses changed host key"  bash -c "! '$RA' run $T 'echo leaked'"
+t "re-check with new fp"      "$RA" check "$T" "$(ssh-keygen -lf "$W/hostkey.pub" | awk '{print $2}')"
+t "forget"                    bash -c "'$RA' forget $T && ! '$RA' run $T true"
+
+echo; [ "$fails" = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

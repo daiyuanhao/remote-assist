@@ -8,14 +8,26 @@ $Hours = 4
 $SshDir = Join-Path $env:ProgramData 'ssh'
 $RuleName = 'RemoteAssist-SSH'
 $TaskName = 'RemoteAssist-AutoOff'
+$StateFile = Join-Path $SshDir 'remote-assist-state.txt'
+$DeadlineFile = Join-Path $SshDir 'remote-assist-deadline.txt'
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
   Write-Host 'Not running as administrator. Press Win+R, paste the command, then press Ctrl+Shift+Enter.' -ForegroundColor Red
+  Write-Host 'If that does not work: right-click Start > Terminal (Admin) or Windows PowerShell (Admin), paste, Enter.' -ForegroundColor Red
   return
 }
 
-if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+# Remember how sshd was before we touched it, so turning off restores that
+# instead of disabling an SSH server the owner already used. Only on the first run.
+$svc = Get-Service sshd -ErrorAction SilentlyContinue
+if (-not (Test-Path $StateFile)) {
+  if (-not (Test-Path $SshDir)) { New-Item -ItemType Directory -Path $SshDir -Force | Out-Null }
+  if ($svc) { $state = @('StartType=' + $svc.StartType, 'Status=' + $svc.Status) } else { $state = @('StartType=none', 'Status=none') }
+  Set-Content -Path $StateFile -Value $state -Encoding ascii
+}
+
+if (-not $svc) {
   Write-Host 'Installing OpenSSH Server (can take a few minutes)...'
   Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' | Out-Null
 }
@@ -43,15 +55,18 @@ function Add-Key([string]$path, [bool]$adminFile) {
 Add-Key (Join-Path $SshDir 'administrators_authorized_keys') $true
 Add-Key (Join-Path $env:USERPROFILE '.ssh\authorized_keys') $false
 
-# Auto off: a one-shot SYSTEM task runs the disable script later.
+# Auto off: a one-shot SYSTEM task runs the disable script later. It also runs
+# on battery, and runs as soon as possible if the PC was asleep or off at that time.
 $autoOff = 'not scheduled'
 try {
   $off = Join-Path $SshDir 'remote-assist-disable.ps1'
   Invoke-WebRequest -UseBasicParsing -Uri ($Site + '/win/disable.ps1') -OutFile $off
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + $off + '" "' + $env:USERPROFILE + '"')
   $at = (Get-Date).AddHours($Hours)
-  Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger (New-ScheduledTaskTrigger -Once -At $at) -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+  Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
   $autoOff = $at.ToString('yyyy-MM-dd HH:mm')
+  Set-Content -Path $DeadlineFile -Value $at.ToString('o') -Encoding ascii
 } catch { Write-Host ('Auto off could not be scheduled: ' + $_.Exception.Message) -ForegroundColor Yellow }
 
 $keygen = Join-Path $env:WINDIR 'System32\OpenSSH\ssh-keygen.exe'
@@ -64,3 +79,12 @@ Write-Host ('  host        : ' + ($ips -join ', '))
 Write-Host ('  fingerprint : ' + $fp)
 Write-Host ('  auto off at : ' + $autoOff)
 Write-Host '  Send the user, host and fingerprint lines to the person helping you.'
+
+# Elevating with another admin account (a standard user typing an admin password)
+# makes USERNAME that admin account, not the person at the screen. Say so.
+try {
+  $console = (Get-CimInstance Win32_ComputerSystem).UserName
+  if ($console -and ($console -split '\\')[-1] -ne $env:USERNAME) {
+    Write-Host ('  Note: the signed-in user is ' + $console + ', but this ran as ' + $env:USERNAME + '. Login works as ' + $env:USERNAME + '.') -ForegroundColor Yellow
+  }
+} catch {}

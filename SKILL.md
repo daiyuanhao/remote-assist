@@ -7,28 +7,37 @@ description: 远程协助排障：让对方的 Windows 或 Mac 一键开启只�
 
 对方电脑只需打开引导页、复制一条命令运行；之后所有排查都由 AI 通过 SSH 完成。
 
-- 引导页：https://daiyuanhao.github.io/remote-assist/ （源文件 `site/`，自动识别 Windows/Mac）
-- 本机工具：`~/.agents/skills/remote-assist/scripts/ra`
-- 授权密钥：本机 `~/.ssh/id_rsa.pub`，注释统一为 `remote-assist`，关闭脚本按这个注释删除。
+- 引导页：https://daiyuanhao.github.io/remote-assist/ （源文件 `docs/`，自动识别 Windows/Mac）
+- 本机工具：`~/.agents/skills/remote-assist/scripts/ra`（`ra` 不带参数看全部子命令）
+- 授权密钥：本机 `~/.ssh/id_rsa`（`RA_KEY` 可改），公钥注释统一为 `remote-assist`，关闭脚本按这个注释删除。
+- 主机指纹固定在 `~/.cache/remote-assist/known_hosts`，不进 `~/.ssh/known_hosts`；会话日志在 `~/.cache/remote-assist/logs/<host>_<port>/<日期>.log`。
 
 ## 流程
 
 1. **征得对方同意**，说明会开启远程命令通道、用完会关闭。
-2. 把引导页链接发给对方（或通过远控软件在对方电脑上打开）。对方按页面操作，回传 `user`、`host`、`fingerprint`。开启后 SSH 只认密钥（密码登录被关闭），4 小时后自动关闭。
-   - Windows：Win+R 粘贴，Ctrl+Shift+Enter 以管理员运行。
+2. 把引导页链接发给对方（或通过远控软件在对方电脑上打开）。对方按页面操作，回传 `user`、`host`、`fingerprint`。开启后 SSH 只认密钥（密码登录被关闭），4 小时后自动关闭；电脑在那时睡眠或关机，醒来/开机后立即关闭。
+   - Windows：Win+R 粘贴，Ctrl+Shift+Enter 以管理员运行；不行就右键开始 →「终端(管理员)」粘贴。
    - Mac：终端粘贴，输入一次开机密码。
-3. 检查连通：`ra check <user>@<host> <fingerprint>`，先核对主机指纹，不一致就停止并告诉用户；一致后输出 `ok: Windows` / `ok: macOS`。
+   - 关闭时恢复开启前的状态：对方原本就在用 SSH/远程登录的，关闭后只删密钥和配置，不会把服务关掉。
+3. 连通并固定指纹：`ra check <user>@<host> <fingerprint>`。指纹不一致就停止并告诉用户；一致后写入固定指纹，输出 `ok: Windows` / `ok: macOS` 和远端状态（自动关闭时间、隧道）。之后的子命令都严格校验这个指纹，没 check 过会拒绝执行。
+   - 回传了多个 IP 时，逐个试，能连上的那个就是。
    - 超时：多半不在同一网络或防火墙拦截。不同网段但可路由时直接用 IP。
    - 跨网络（对方在家、热点等）：让对方改用页面上「不在同一个网络时」的命令。它在开启 SSH 后再打一条 Pinggy 隧道（`win/tunnel.ps1` / `mac/tunnel.sh`），回传的 host 形如 `xxx.run.pinggy-free.link:34695`，直接 `ra check <user>@<host:port> <fingerprint>`，`ra` 的所有子命令都支持 `:port`。
-   - 隧道安全：脚本在 SSH 未开启、未关闭密码登录或没有自动关闭任务时拒绝打隧道；端到端仍是 SSH，**必须校验 fingerprint**（Pinggy 只转发加密流量）。免费隧道 60 分钟断一次，自动重连后地址会变，需要对方重发。关闭脚本和自动关闭会一并结束隧道。
+   - 隧道安全：脚本在 SSH 未开启、未关闭密码登录或没有自动关闭任务时拒绝打隧道；端到端仍是 SSH，**必须校验 fingerprint**（Pinggy 只转发加密流量）。免费隧道 60 分钟断一次，自动重连后地址会变，需要对方重发，再 `ra check` 新地址。关闭脚本和自动关闭会一并结束隧道。
    - 本机若开着 Clash 等 TUN 代理，内网 IP 可能被代理接走（`route -n get <ip>` 走 utun），表现为端口能连但 SSH 立刻断开；连 Pinggy 地址不受影响。
+   - 同一 IP 换了一台电脑、或对方重装过系统，指纹会变：拿到新指纹重新 `ra check` 即可覆盖；`ra forget` 清掉旧的。
 4. 排查：
-   - Windows：`ra ps <user>@<host> <<'EOF' ... EOF`（PowerShell，UTF-8 输出，管理员账号的 SSH 会话本身就是提权的）。
-   - Mac：`ra sh <user>@<host> <<'EOF' ... EOF`。
+   - 先跑诊断包：`ra diag <t>` 列出主题，`ra diag <t> overview`（系统概况）、`network`、`disk`、`printer`、`slow`，Windows 另有 `update`。全部只读。脚本在 `scripts/diag/{win,mac}/`，第一行注释就是主题说明；同类问题第二次出现时，把用到的命令沉淀成新主题。
+   - 自定义命令：`ra run <t> '<命令>'` 或 `ra run <t> <<'EOF' ... EOF`，按 check 记下的系统自动用 PowerShell（Windows）或 bash（Mac）；也可以用 `ra ps` / `ra sh` 强制指定。PowerShell 输出 UTF-8，脚本大小不限（大脚本自动上传成文件执行），管理员账号的 SSH 会话本身就是提权的。
+   - 传文件：`ra push <t> <本地> [远端路径]`、`ra pull <t> <远端路径> [本地]`（Windows 路径用正斜杠，如 `C:/Windows/INF/setupapi.dev.log`）。拉日志回来本地分析比远端 grep 灵活。
    - 先只读诊断，再动手。删任务、重启服务、改系统或安全设置、重启电脑前先问用户。
-5. 结束后让对方运行页面上的「关闭」命令（或由 AI 远程执行 `site/win/disable.ps1` / `site/mac/disable.sh` 的内容，执行后连接会断开）。
+   - Mac 的 SSH 会话默认没有「完全磁盘访问权限」，读 `~/Library/Mail`、`Safari` 等受保护目录会 `Operation not permitted`；需要时请对方在「系统设置 → 通用 → 共享 → 远程登录 ⓘ」打开「允许远程用户完全磁盘访问」，用完关掉。
+   - 需要 sudo 的操作 Mac 上做不了（没有密码）；把命令交给对方在终端里执行。
+5. 时间不够：Windows 用 `ra extend <t> [小时]`（1–12，从现在算）。Mac 上助手只能提前、不能延后，需要对方重新运行开启命令（重置为 4 小时）。
+6. 结束：`ra off <t>` 远程关闭（Windows 立即触发自动关闭任务；Mac 一分钟内由自动关闭任务执行），连接随之断开。也可以让对方运行页面上的「关闭」命令。之后再 `ra check` 应当连不上，以此确认已关闭。
+7. 收尾：按会话日志（`ra log <t>`）给用户一份结论：现象、原因、做了哪些改动、对方后续要注意什么。
 
-## 常用诊断
+## 常用诊断（诊断包之外）
 
 Windows 打印：`Get-Printer`、`Get-PrintJob`、`Get-CimInstance Win32_Printer`（DetectedErrorState）、`Get-WinEvent Microsoft-Windows-PrintService/Admin`、`C:\Windows\INF\setupapi.dev.log`、待重启标记 `HKLM:\...\WindowsUpdate\Auto Update\RebootRequired`。
 
@@ -36,6 +45,7 @@ Mac 打印：`lpstat -t`、`lpoptions -p <queue> -l`、`/var/log/cups/error_log`
 
 ## 修改与发布
 
-- 改完 `site/` 后发布：`scripts/publish`（推送到 GitHub 仓库 `daiyuanhao/remote-assist` 的 Pages）。
+- 这个目录就是 GitHub 仓库 `daiyuanhao/remote-assist` 的工作副本，Pages 从 `docs/` 发布。改完提交后运行 `scripts/publish`：推送并等到线上脚本与本地一致。
+- 自测：`scripts/selftest` 用本机临时 sshd（非 root、只监听 127.0.0.1）跑一遍 `ra` 的指纹固定、执行、传文件、诊断包，并对全部脚本做 shellcheck 与 PowerShell 语法检查（需要 `pwsh`，可用 `PWSH=` 指定路径）。开启/关闭脚本会改系统设置，只能在真机上验证。
 - 脚本输出保持纯 ASCII：Windows PowerShell 5.1 的 `irm` 对无 charset 的文本可能按错误编码解码。
-- 换密钥时同时改 `site/win/enable.ps1` 和 `site/mac/enable.sh` 里的 `PubKey`，不要把带个人邮箱的原始注释发布出去。
+- 换密钥时同时改 `docs/win/enable.ps1` 和 `docs/mac/enable.sh` 里的 `PubKey`，不要把带个人邮箱的原始注释发布出去。

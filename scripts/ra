@@ -1,37 +1,174 @@
 #!/bin/bash
 # Remote Assist helper for the helping side (this Mac).
-# <user@host> may end in :port (e.g. a Pinggy tunnel address user@xxx.pinggy-free.link:34695).
-#   ra check <user@host> [SHA256:fp]  verify host fingerprint (from the enable output),
-#                                    then test our key login and print the remote OS
-#   ra ps    <user@host> < x.ps1  run PowerShell on Windows, UTF-8 output
-#   ra sh    <user@host> < x.sh   run bash on macOS
+# <t> is user@host, optionally ending in :port (a Pinggy address user@xxx.pinggy-free.link:34695).
+#
+#   ra check  <t> [SHA256:fp]   verify the host fingerprint and pin it, test key login, show OS and auto-off
+#   ra run    <t> [command]     run a command or stdin script; PowerShell on Windows, bash on macOS
+#   ra ps     <t> [command]     same, forcing PowerShell (UTF-8 output, any script size)
+#   ra sh     <t> [command]     same, forcing bash
+#   ra diag   <t> [topic]       read-only diagnostic pack (no topic: list them)
+#   ra push   <t> <local> [remote]   copy a file or folder to the remote (default: its home)
+#   ra pull   <t> <remote> [local]   copy from the remote (default: current folder)
+#   ra shell  <t>               interactive session
+#   ra status <t>               SSH, tunnel and auto-off state on the remote
+#   ra extend <t> [hours]       push auto-off later (Windows; default 2h from now)
+#   ra off    <t>               turn Remote Assist off on the remote (connection ends)
+#   ra log    <t>               print the session log path (every run/diag is recorded)
+#   ra forget <t>               drop the pinned host key
+#
+# Host keys are pinned in $RA_HOME/known_hosts (default ~/.cache/remote-assist), never ~/.ssh,
+# so a reused LAN IP or Pinggy address belonging to another computer cannot clash or slip in.
 set -uo pipefail
+RA_HOME="${RA_HOME:-$HOME/.cache/remote-assist}"
+RA_KEY="${RA_KEY:-$HOME/.ssh/id_rsa}"
+DIAG="$(cd "$(dirname "$0")" && pwd)/diag"
+KH="$RA_HOME/known_hosts"
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
 cmd="${1:-}"; target="${2:-}"
-[ -n "$cmd" ] && [ -n "$target" ] || { sed -n '2,7p' "$0"; exit 2; }
+[ -n "$cmd" ] && [ -n "$target" ] || usage
+shift 2
 port=22
 if [[ "$target" =~ ^(.+):([0-9]+)$ ]]; then target="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"; fi
-SSH=(ssh -p "$port" -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR "$target")
-quiet() { grep -v 'post-quantum\|store now, decrypt later\|may need to be upgraded'; }
+[[ "$target" == *@* ]] || { echo "target must be user@host[:port]"; exit 2; }
+host="${target#*@}"
+khost="$host"; [ "$port" = 22 ] || khost="[$host]:$port"
+id="${host}_${port}"
+mkdir -p "$RA_HOME/os" "$RA_HOME/logs" && touch "$KH" && chmod 700 "$RA_HOME"
+
+OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -o UserKnownHostsFile="$KH"
+      -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ServerAliveInterval=15)
+[ -f "$RA_KEY" ] && OPTS+=(-i "$RA_KEY" -o IdentitiesOnly=yes)
+SSH=(ssh -p "$port" "${OPTS[@]}")
+SCP=(scp -P "$port" -r "${OPTS[@]}")
+quiet() { grep -v 'post-quantum\|store now, decrypt later\|may need to be upgraded\|openssh.com/pq'; }
+pinned() { ssh-keygen -F "$khost" -f "$KH" >/dev/null 2>&1; }
+need_pin() { pinned || { echo "host key not pinned yet: run  ra check $target$( [ "$port" = 22 ] || echo ":$port") <fingerprint>  first"; exit 1; }; }
+os_of() { cat "$RA_HOME/os/$id" 2>/dev/null; }
+logfile() { mkdir -p "$RA_HOME/logs/$id"; echo "$RA_HOME/logs/$id/$(date +%F).log"; }
+
+# Run $1 (script text) remotely with shell $2 (ps|sh); log script and output.
+run_script() {
+  local body="$1" kind="$2" log out rc
+  need_pin
+  log=$(logfile)
+  { echo ""; echo "=== $(date '+%F %T') $kind $target:$port"; echo "$body"; echo "--- output"; } >> "$log"
+  if [ "$kind" = ps ]; then
+    body="[Console]::OutputEncoding=[Text.Encoding]::UTF8; \$ProgressPreference='SilentlyContinue'; \$ErrorActionPreference='Continue'
+$body"
+    if [ "${#body}" -le 2000 ]; then
+      # cmd.exe (the default OpenSSH shell) caps a command line at 8191 chars;
+      # base64 UTF-16 grows ~2.7x, so only small scripts go inline.
+      local enc; enc=$(printf '%s' "$body" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+      "${SSH[@]}" "$target" "powershell -NoProfile -NonInteractive -EncodedCommand $enc" 2>&1 | quiet | tee -a "$log"
+      rc=${PIPESTATUS[0]}
+    else
+      # Larger scripts: upload as UTF-8 with BOM (so PowerShell 5.1 reads it as UTF-8), run, delete.
+      local tmp name; tmp=$(mktemp -t ra); name="ra-$$-$RANDOM.ps1"
+      { printf '\xef\xbb\xbf'; printf '%s\n' "$body"; } > "$tmp"
+      "${SCP[@]}" -q "$tmp" "$target:$name" 2>&1 | quiet; rm -f "$tmp"
+      "${SSH[@]}" "$target" "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $name & del $name" 2>&1 | quiet | tee -a "$log"
+      rc=${PIPESTATUS[0]}
+    fi
+  else
+    printf '%s\n' "$body" | "${SSH[@]}" "$target" 'bash -s' 2>&1 | quiet | tee -a "$log"
+    rc=${PIPESTATUS[1]}
+  fi
+  echo "--- exit $rc" >> "$log"
+  return "$rc"
+}
+# Script text from the remaining args, or stdin.
+script_text() { if [ $# -gt 0 ]; then printf '%s' "$*"; else cat; fi; }
+kind_for() { case "$(os_of)" in Windows) echo ps;; macOS) echo sh;; *) echo "unknown remote OS: run ra check first" >&2; exit 1;; esac; }
 
 case "$cmd" in
   check)
-    fp="${3:-}"
+    fp="${1:-}"
     if [ -n "$fp" ]; then
-      got=$(ssh-keyscan -T 8 -p "$port" -t ed25519 "${target#*@}" 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')
-      [ "$got" = "$fp" ] || { echo "fingerprint mismatch: expected $fp, got ${got:-nothing}. Do not connect."; exit 1; }
-      echo "fingerprint ok"
+      line=$(ssh-keyscan -T 8 -p "$port" -t ed25519 "$host" 2>/dev/null | grep -v '^#' | head -1)
+      got=$(printf '%s\n' "$line" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')
+      [ -n "$line" ] && [ "$got" = "$fp" ] || { echo "fingerprint mismatch: expected $fp, got ${got:-nothing}. Do not connect."; exit 1; }
+      ssh-keygen -R "$khost" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old"
+      printf '%s\n' "$line" >> "$KH"
+      echo "fingerprint ok (pinned)"
+    else
+      pinned || { echo "pass the fingerprint from the enable output: ra check $target$( [ "$port" = 22 ] || echo ":$port") SHA256:..."; exit 1; }
     fi
-    out=$("${SSH[@]}" 'uname -s 2>/dev/null || ver' 2>&1 | quiet)
+    out=$("${SSH[@]}" "$target" 'uname -s 2>/dev/null || ver' 2>&1 | quiet)
     case "$out" in
-      *Darwin*) echo "ok: macOS";;
-      *Windows*|*10.0.*) echo "ok: Windows";;
+      *Darwin*) echo macOS > "$RA_HOME/os/$id"; echo "ok: macOS";;
+      *Windows*|*10.0.*) echo Windows > "$RA_HOME/os/$id"; echo "ok: Windows";;
       *) echo "unreachable: $out"; exit 1;;
-    esac;;
-  ps)
-    body="[Console]::OutputEncoding=[Text.Encoding]::UTF8; \$ProgressPreference='SilentlyContinue'; $(cat)"
-    enc=$(printf '%s' "$body" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
-    "${SSH[@]}" "powershell -NoProfile -NonInteractive -EncodedCommand $enc" 2>&1 | quiet;;
-  sh)
-    "${SSH[@]}" 'bash -s' 2>&1 | quiet;;
-  *) sed -n '2,7p' "$0"; exit 2;;
+    esac
+    exec "$0" status "$target:$port";;
+  run) need_pin; k=$(kind_for) || exit 1; run_script "$(script_text "$@")" "$k";;
+  ps)  run_script "$(script_text "$@")" ps;;
+  sh)  run_script "$(script_text "$@")" sh;;
+  diag)
+    need_pin; k=$(kind_for) || exit 1; d="$DIAG/$( [ "$k" = ps ] && echo win || echo mac )"; ext=$( [ "$k" = ps ] && echo ps1 || echo sh )
+    topic="${1:-}"
+    if [ -z "$topic" ] || [ ! -f "$d/$topic.$ext" ]; then
+      [ -n "$topic" ] && echo "no topic '$topic'."
+      echo "topics for $(os_of):"; for f in "$d"/*."$ext"; do n=$(basename "$f" ."$ext"); printf '  %-10s %s\n' "$n" "$(sed -n '1s/^# *//p' "$f")"; done
+      exit 2
+    fi
+    run_script "$(cat "$d/$topic.$ext")" "$k";;
+  push)
+    need_pin; [ $# -ge 1 ] || usage
+    "${SCP[@]}" "$1" "$target:${2:-.}" 2>&1 | quiet; rc=${PIPESTATUS[0]}
+    echo "=== $(date '+%F %T') push $1 -> ${2:-~} (exit $rc)" >> "$(logfile)"; exit "$rc";;
+  pull)
+    need_pin; [ $# -ge 1 ] || usage
+    "${SCP[@]}" "$target:$1" "${2:-.}" 2>&1 | quiet; rc=${PIPESTATUS[0]}
+    echo "=== $(date '+%F %T') pull $1 -> ${2:-.} (exit $rc)" >> "$(logfile)"; exit "$rc";;
+  shell)
+    need_pin; exec ssh -t -p "$port" "${OPTS[@]/BatchMode=yes/BatchMode=no}" "$target";;
+  status)
+    need_pin
+    if [ "$(os_of)" = Windows ]; then
+      run_script '$s = Get-Service sshd; $t = Get-ScheduledTask RemoteAssist-AutoOff -ErrorAction SilentlyContinue
+$d = Join-Path $env:ProgramData "ssh\remote-assist-deadline.txt"
+"sshd        : " + $s.Status + " / " + $s.StartType
+if ($t -and (Test-Path $d)) { $at = [datetime](Get-Content $d); "auto off at : " + $at.ToString("yyyy-MM-dd HH:mm") + "  (in " + [int]($at - (Get-Date)).TotalMinutes + " min)" }
+elseif ($t) { "auto off at : " + $t.Triggers[0].StartBoundary } else { "auto off at : NOT SCHEDULED" }
+$tun = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq "ssh.exe" -and $_.CommandLine -match "a\.pinggy\.io" }).Count
+"tunnel      : " + $(if ($tun) { "running" } else { "no" })
+"elevated    : " + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)' ps
+    else
+      run_script 'D="/Library/Application Support/RemoteAssist"
+dl=$(cat "$D/deadline" 2>/dev/null); u=$(cat ~/.remote-assist-off 2>/dev/null | tr -dc 0-9)
+[ -n "$u" ] && [ -n "$dl" ] && [ "$u" -lt "$dl" ] && dl=$u
+if [ -n "$dl" ]; then echo "auto off at : $(date -r "$dl" "+%F %H:%M")  (in $(( (dl - $(date +%s)) / 60 )) min)"; else echo "auto off at : NOT SCHEDULED (old enable script?)"; fi
+w=$(sed -n "s/was_on=//p" "$D/state" 2>/dev/null)
+if [ "$w" = 1 ]; then w="yes (stays on after off)"; elif [ "$w" = 0 ]; then w=no; else w=unknown; fi; echo "SSH on before: $w"
+echo "tunnel      : $(pgrep -f tcp@a.pinggy.io >/dev/null && echo running || echo no)"
+echo "macOS       : $(sw_vers -productVersion)"' sh
+    fi;;
+  extend)
+    need_pin; h="${1:-2}"
+    [[ "$h" =~ ^[0-9]+$ ]] && [ "$h" -ge 1 ] && [ "$h" -le 12 ] || { echo "hours must be 1-12"; exit 2; }
+    if [ "$(os_of)" = Windows ]; then
+      run_script "\$at = (Get-Date).AddHours($h)
+Set-ScheduledTask -TaskName RemoteAssist-AutoOff -Trigger (New-ScheduledTaskTrigger -Once -At \$at) | Out-Null
+Set-Content -Path (Join-Path \$env:ProgramData 'ssh\remote-assist-deadline.txt') -Value \$at.ToString('o') -Encoding ascii
+'auto off moved to ' + \$at.ToString('yyyy-MM-dd HH:mm')" ps
+    else
+      echo "On a Mac the helper can only bring auto-off forward (by design: extending needs the owner's password)."
+      echo "Ask them to run the enable command again; that resets auto-off to 4 hours from now."
+      exit 1
+    fi;;
+  off)
+    need_pin
+    if [ "$(os_of)" = Windows ]; then
+      # The auto-off task runs disable.ps1 as SYSTEM outside this session, so stopping sshd cannot cut it short.
+      run_script 'if (Get-ScheduledTask RemoteAssist-AutoOff -ErrorAction SilentlyContinue) { Start-ScheduledTask RemoteAssist-AutoOff; "turning off now (auto-off task started)" }
+else { "no auto-off task; running disable.ps1 directly"; irm https://daiyuanhao.github.io/remote-assist/win/disable.ps1 | iex }' ps
+    else
+      run_script 'date +%s > ~/.remote-assist-off && echo "turning off within a minute (auto-off job picks it up)"
+[ -f /Library/LaunchDaemons/com.remote-assist.autooff.plist ] || echo "WARNING: no auto-off job here; ask the owner to run the disable command"' sh
+    fi
+    echo "Confirm later: ra check should fail (connection refused / timeout).";;
+  log) f=$(logfile); echo "$f"; ls -1 "$RA_HOME/logs/$id" 2>/dev/null | sed 's/^/  /';;
+  forget) ssh-keygen -R "$khost" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old" "$RA_HOME/os/$id"; echo "forgot $khost";;
+  *) usage;;
 esac
