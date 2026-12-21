@@ -1,11 +1,12 @@
 #!/bin/bash
-# Remote Assist - enable SSH (Remote Login) on macOS: key login only,
-# password login off, turns itself off automatically after HOURS hours.
+# Remote Assist - enable SSH (Remote Login) on macOS: key login only, password login off,
+# turns itself off automatically once unused for IDLE_HOURS hours, and after MAX_HOURS at the latest.
 # Run in Terminal:  curl -fsSL https://daiyuanhao.github.io/remote-assist/mac/enable.sh | bash
 set -e
 SITE='https://daiyuanhao.github.io/remote-assist'
 PUBKEY='ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDLqYWGYCPVL+ZH6OLpO8RxXK4n4MJfU1Vy15n2kYptRr0DoI7UW4q0+Bf5pB0t8aXNH96qvpb5j6QEXMMWjAehQn61sofvVGOiRbFG2FgwPl+yxEMjt3TAGuoSq+81ctxyrrARBgdwOn78VUAEpNTO0Jdzqqt2txUg56QUU/03azR0DYwmC4gHKAJlM0fER3bG04PhK0m9SJjkS80ncFxfp5ItlZh6oZiOjaiIZ2fq72T5VF63+jWo7amuvclpD27S27njUdbjchTnU8JKJcYZ8s8S1QXcNjpdsVnZwNkPHtAkUnrvnwDOYVpkpUMpvFeQNpgpAiiZFVKUYHz9WGLuw+h9IxnCOto5Wq1MzyI+F/WAy24WaOASvuVhPZiEL4YelP66g5xr4Bcjv3NdHkI0Eu6xcuXfupzy54LxfKCHDpl2K3PIAgQqB/DIkTbEralJxmv+iO7cpw4ukjESK6Eq+fJrWubNO8Bj7fLhiVof+6c90TF9QApWrNeNiJZjCgk= remote-assist'
-HOURS=4
+IDLE_HOURS=2   # off this long after the helper's last command (its ra moves the time on each use)
+MAX_HOURS=12   # hard limit: ra cannot move auto-off past it; only running this script again resets it
 DIR='/Library/Application Support/RemoteAssist'
 PLIST='/Library/LaunchDaemons/com.remote-assist.autooff.plist'
 
@@ -38,21 +39,30 @@ fi
 
 # Auto off: a launchd job checks the deadline every minute and at boot, so it
 # still fires if the Mac was asleep or switched off at that time.
-# The helper can bring the deadline forward (never later) by writing an epoch
-# time to ~/.remote-assist-off; only rerunning this script extends it.
+# The helper (no sudo) can move the deadline later by writing an epoch time to
+# ~/.remote-assist-until, which its ra does on every use, but never past the hard
+# limit in cap; and it can bring it forward with ~/.remote-assist-off.
+# Only rerunning this script resets the hard limit.
 AUTO_OFF='not scheduled'
 if sudo curl -fsSL "$SITE/mac/disable.sh" -o "$DIR/disable.sh"; then
-  deadline=$(( $(date +%s) + HOURS * 3600 ))
+  now=$(date +%s); deadline=$(( now + IDLE_HOURS * 3600 )); cap=$(( now + MAX_HOURS * 3600 ))
   echo "$deadline" | sudo tee "$DIR/deadline" >/dev/null
+  echo "$cap" | sudo tee "$DIR/cap" >/dev/null
   echo "$HOME" | sudo tee "$DIR/home" >/dev/null
-  rm -f "$HOME/.remote-assist-off"
+  rm -f "$HOME/.remote-assist-off" "$HOME/.remote-assist-until"
   sudo tee "$DIR/autooff.sh" >/dev/null <<'SH'
 #!/bin/bash
-D='/Library/Application Support/RemoteAssist'
+# Run by launchd as root every minute. Off at max(deadline, ~/.remote-assist-until), never
+# later than cap, or earlier if ~/.remote-assist-off says so. The argument is only for tests.
+D="${1:-/Library/Application Support/RemoteAssist}"
 dl=$(cat "$D/deadline" 2>/dev/null) || exit 0
+cap=$(cat "$D/cap" 2>/dev/null) || cap=$dl
 h=$(cat "$D/home" 2>/dev/null)
-u=$(head -c 20 "$h/.remote-assist-off" 2>/dev/null | tr -dc 0-9)
-[ -n "$u" ] && [ "$u" -lt "$dl" ] && dl=$u
+# Files in the user's home: read a few bytes of a plain file only (a FIFO would block this job).
+num() { [ -f "$1" ] && [ ! -L "$1" ] && head -c 11 "$1" 2>/dev/null | tr -dc 0-9; }
+u=$(num "$h/.remote-assist-until"); [ -n "$u" ] && [ "$u" -gt "$dl" ] && dl=$u
+[ "$dl" -gt "$cap" ] && dl=$cap
+u=$(num "$h/.remote-assist-off"); [ -n "$u" ] && [ "$u" -lt "$dl" ] && dl=$u
 [ "$(date +%s)" -ge "$dl" ] && exec /bin/bash "$D/disable.sh" "$h"
 exit 0
 SH
@@ -67,7 +77,7 @@ SH
 </dict></plist>
 PL
   sudo launchctl bootout system "$PLIST" 2>/dev/null || true
-  sudo launchctl bootstrap system "$PLIST" && AUTO_OFF=$(date -r "$deadline" '+%Y-%m-%d %H:%M')
+  sudo launchctl bootstrap system "$PLIST" && AUTO_OFF="after $IDLE_HOURS h without use, by $(date -r "$cap" '+%Y-%m-%d %H:%M') at the latest"
 fi
 
 sleep 1
@@ -77,7 +87,7 @@ if nc -z -G 2 127.0.0.1 22 2>/dev/null; then
   echo "  user        : $(whoami)"
   echo "  host        : $(ifconfig | awk '/inet / && $2 !~ /^(127\.|169\.254\.)/ {printf "%s ", $2}')"
   echo "  fingerprint : $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')"
-  echo "  auto off at : $AUTO_OFF"
+  echo "  auto off    : $AUTO_OFF"
   echo "  Send the user, host and fingerprint lines to the person helping you."
 else
   echo ""

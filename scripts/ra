@@ -11,10 +11,14 @@
 #   ra pull   <t> <remote> [local]   copy from the remote (default: current folder)
 #   ra shell  <t>               interactive session
 #   ra status <t>               SSH, tunnel and auto-off state on the remote
-#   ra extend <t> [hours]       push auto-off later (Windows; default 2h from now)
+#   ra extend <t> [hours]       keep it on for N hours from now even if unused (1-12, default 4)
 #   ra off    <t>               turn Remote Assist off on the remote (connection ends)
 #   ra log    <t>               print the session log path (every run/diag is recorded)
 #   ra forget <t>               drop the pinned host key
+#
+# Auto-off: the remote turns itself off 2 hours after the helper's last command and at its hard
+# limit (12 hours after enable) at the latest. Every command except check/log/forget first tells
+# the remote it is in use (at most every 5 minutes), which moves auto-off to 2 hours from then.
 #
 # Host keys are pinned in $RA_HOME/known_hosts (default ~/.cache/remote-assist), never ~/.ssh,
 # so a reused LAN IP or Pinggy address belonging to another computer cannot clash or slip in.
@@ -25,9 +29,10 @@
 set -uo pipefail
 RA_HOME="${RA_HOME:-$HOME/.cache/remote-assist}"
 RA_KEY="${RA_KEY:-$HOME/.ssh/id_rsa}"
+IDLE_MIN=120   # auto-off this long after the last command; the remote caps it at its hard limit
 DIAG="$(cd "$(dirname "$0")" && pwd)/diag"
 KH="$RA_HOME/known_hosts"
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 cmd="${1:-}"; target="${2:-}"
 [ -n "$cmd" ] && [ -n "$target" ] || usage
@@ -36,7 +41,7 @@ port=22
 if [[ "$target" =~ ^(.+):([0-9]+)$ ]]; then target="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"; fi
 [[ "$target" == *@* ]] || { echo "target must be user@host[:port]"; exit 2; }
 user="${target%@*}"; host="${target#*@}"
-mkdir -p "$RA_HOME/os" "$RA_HOME/logs" "$RA_HOME/moved" && touch "$KH" && chmod 700 "$RA_HOME"
+mkdir -p "$RA_HOME/os" "$RA_HOME/logs" "$RA_HOME/moved" "$RA_HOME/beat" && touch "$KH" && chmod 700 "$RA_HOME"
 # A check with a fingerprint introduces an address afresh; anything else follows earlier moves.
 if [ "$cmd" = check ] && [ -n "${1:-}" ]; then
   rm -f "$RA_HOME/moved/${host}_${port}"
@@ -62,19 +67,10 @@ need_pin() { pinned || { echo "host key not pinned yet: run  ra check $target$( 
 os_of() { cat "$RA_HOME/os/$id" 2>/dev/null; }
 logfile() { mkdir -p "$RA_HOME/logs/$id"; echo "$RA_HOME/logs/$id/$(date +%F).log"; }
 
-# Move to the remote's newest tunnel address, if it published one. Asked at most every 5 minutes.
+# Move to the remote's newest tunnel address $1 (read by heartbeat), if it differs.
 follow_tunnel() {
   [[ "$host" == *pinggy* || -n "${RA_FOLLOW:-}" ]] || return 0
-  pinned || return 0
-  local stamp="$RA_HOME/moved/.asked_$id" where new nhost nport nkh key
-  [ -z "$(find "$stamp" -mmin -5 2>/dev/null)" ] || return 0
-  case "$(os_of)" in
-    Windows) where='type "%ProgramData%\ssh\remote-assist-tunnel.txt" 2>nul';;
-    macOS) where='cat ~/.remote-assist-tunnel 2>/dev/null';;
-    *) return 0;;
-  esac
-  new=$("${SSH[@]}" "$target" "$where" 2>/dev/null | tr -d '\r' | head -1) || return 0
-  touch "$stamp"
+  local new="$1" nhost nport nkh key
   [[ "$new" =~ ^([A-Za-z0-9.-]+):([0-9]+)$ ]] || return 0
   nhost="${BASH_REMATCH[1]}"; nport="${BASH_REMATCH[2]}"
   [ "$nhost:$nport" != "$host:$port" ] || return 0
@@ -94,6 +90,64 @@ follow_tunnel() {
   echo "ra: tunnel address renewed, now using $new" >&2
   host="$nhost"; port="$nport"; target="$user@$host"; khost="$nkh"; id="${host}_${port}"
   SSH=(ssh -p "$port" "${OPTS[@]}"); SCP=(scp -P "$port" -r "${OPTS[@]}")
+  touch "$RA_HOME/beat/$id"
+}
+
+# Remote scripts that keep auto-off at least $1 minutes from now (never past the remote's hard limit,
+# never earlier than already set) and print until=, cap= and tunnel= lines.
+# A remote turned on by an older enable script has no cap file: it prints no cap= and keeps its time.
+keep_ps() { sed "s/@MIN@/$1/" <<'PS'
+$d = Join-Path $env:ProgramData 'ssh'; $f = Join-Path $d 'remote-assist-deadline.txt'; $c = Join-Path $d 'remote-assist-cap.txt'
+if ((Get-ScheduledTask RemoteAssist-AutoOff -ErrorAction SilentlyContinue) -and (Test-Path $f)) {
+  $cur = [datetime](Get-Content $f | Select-Object -First 1)
+  if (Test-Path $c) {
+    $cap = [datetime](Get-Content $c | Select-Object -First 1)
+    $want = (Get-Date).AddMinutes(@MIN@); if ($want -gt $cap) { $want = $cap }
+    # Already due (e.g. just woke after sleeping past it): leave it to the auto-off task.
+    if ($want -gt $cur -and $cur -gt (Get-Date)) {
+      Set-ScheduledTask -TaskName RemoteAssist-AutoOff -Trigger (New-ScheduledTaskTrigger -Once -At $want) | Out-Null
+      Set-Content -Path $f -Value $want.ToString('o') -Encoding ascii; $cur = $want
+    }
+    'cap=' + $cap.ToString('yyyy-MM-dd HH:mm')
+  }
+  'until=' + $cur.ToString('yyyy-MM-dd HH:mm')
+}
+'tunnel=' + (Get-Content (Join-Path $d 'remote-assist-tunnel.txt') -ErrorAction SilentlyContinue | Select-Object -First 1)
+PS
+}
+keep_sh() { sed "s/@MIN@/$1/" <<'SH'
+D="${RA_REMOTE_DIR:-/Library/Application Support/RemoteAssist}"; f=~/.remote-assist-until
+now=$(date +%s); n=$(( now + @MIN@ * 60 ))
+# Same rule as the remote's auto-off job (without ~/.remote-assist-off).
+eff() { u=$(head -c 11 "$f" 2>/dev/null | tr -dc 0-9); e=$dl; [ -n "$u" ] && [ "$u" -gt "$e" ] && e=$u; [ "$e" -gt "$cap" ] && e=$cap; }
+if [ -f "$D/cap" ]; then
+  dl=$(cat "$D/deadline"); cap=$(cat "$D/cap"); eff
+  # Already due (e.g. just woke after sleeping past it): leave it to the auto-off job.
+  if [ "$now" -lt "$e" ] && { [ -z "$u" ] || [ "$u" -lt "$n" ]; }; then echo "$n" > "$f"; eff; fi
+  echo "cap=$(date -r "$cap" '+%F %H:%M')"; echo "until=$(date -r "$e" '+%F %H:%M')"
+elif [ -f "$D/deadline" ]; then echo "until=$(date -r "$(cat "$D/deadline")" '+%F %H:%M')"; fi
+echo "tunnel=$(cat ~/.remote-assist-tunnel 2>/dev/null)"
+SH
+}
+# Small PowerShell script over ssh, not logged.
+remote_ps() {
+  local enc; enc=$(printf '%s' "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \$ProgressPreference='SilentlyContinue'
+$1" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+  "${SSH[@]}" "$target" "powershell -NoProfile -NonInteractive -EncodedCommand $enc" 2>/dev/null
+}
+# Tell the remote it is in use (auto-off moves to IDLE_MIN from now) and follow its tunnel.
+# At most every 5 minutes; a failure here never blocks the command itself.
+heartbeat() {
+  pinned || return 0
+  local stamp="$RA_HOME/beat/$id" out
+  [ -z "$(find "$stamp" -mmin -5 2>/dev/null)" ] || return 0
+  case "$(os_of)" in
+    Windows) out=$(remote_ps "$(keep_ps "$IDLE_MIN")") || return 0;;
+    macOS) out=$(keep_sh "$IDLE_MIN" | "${SSH[@]}" "$target" 'bash -s' 2>/dev/null) || return 0;;
+    *) return 0;;
+  esac
+  touch "$stamp"
+  follow_tunnel "$(printf '%s\n' "$out" | tr -d '\r' | sed -n 's/^tunnel=//p' | head -1)"
 }
 
 # Run $1 (script text) remotely with shell $2 (ps|sh); log script and output.
@@ -130,7 +184,7 @@ $body"
 script_text() { if [ $# -gt 0 ]; then printf '%s' "$*"; else cat; fi; }
 kind_for() { case "$(os_of)" in Windows) echo ps;; macOS) echo sh;; *) echo "unknown remote OS: run ra check first" >&2; exit 1;; esac; }
 
-case "$cmd" in check|forget|log) ;; *) follow_tunnel;; esac
+case "$cmd" in check|forget|log) ;; *) heartbeat;; esac
 case "$cmd" in
   check)
     fp="${1:-}"
@@ -179,34 +233,44 @@ case "$cmd" in
       run_script '$s = Get-Service sshd; $t = Get-ScheduledTask RemoteAssist-AutoOff -ErrorAction SilentlyContinue
 $d = Join-Path $env:ProgramData "ssh\remote-assist-deadline.txt"
 "sshd        : " + $s.Status + " / " + $s.StartType
-if ($t -and (Test-Path $d)) { $at = [datetime](Get-Content $d); "auto off at : " + $at.ToString("yyyy-MM-dd HH:mm") + "  (in " + [int]($at - (Get-Date)).TotalMinutes + " min)" }
+$c = Join-Path $env:ProgramData "ssh\remote-assist-cap.txt"
+if ($t -and (Test-Path $d)) { $at = [datetime](Get-Content $d); "auto off at : " + $at.ToString("yyyy-MM-dd HH:mm") + "  (in " + [int]($at - (Get-Date)).TotalMinutes + " min; each ra command moves it to 2 h from then)" }
 elseif ($t) { "auto off at : " + $t.Triggers[0].StartBoundary } else { "auto off at : NOT SCHEDULED" }
+if ($t -and (Test-Path $c)) { "hard limit  : " + ([datetime](Get-Content $c)).ToString("yyyy-MM-dd HH:mm") } elseif ($t) { "hard limit  : = auto off (older enable script: ra cannot move it)" }
 $tun = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq "ssh.exe" -and $_.CommandLine -match "a\.pinggy\.io" }).Count
 "tunnel      : " + $(if ($tun) { "running" } else { "no" })
 "elevated    : " + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)' ps
     else
-      run_script 'D="/Library/Application Support/RemoteAssist"
-dl=$(cat "$D/deadline" 2>/dev/null); u=$(cat ~/.remote-assist-off 2>/dev/null | tr -dc 0-9)
+      run_script 'D="${RA_REMOTE_DIR:-/Library/Application Support/RemoteAssist}"
+dl=$(cat "$D/deadline" 2>/dev/null); cap=$(cat "$D/cap" 2>/dev/null)
+u=$(head -c 11 ~/.remote-assist-until 2>/dev/null | tr -dc 0-9)
+[ -n "$cap" ] && [ -n "$u" ] && [ -n "$dl" ] && [ "$u" -gt "$dl" ] && dl=$u
+[ -n "$cap" ] && [ -n "$dl" ] && [ "$dl" -gt "$cap" ] && dl=$cap
+u=$(head -c 11 ~/.remote-assist-off 2>/dev/null | tr -dc 0-9)
 [ -n "$u" ] && [ -n "$dl" ] && [ "$u" -lt "$dl" ] && dl=$u
-if [ -n "$dl" ]; then echo "auto off at : $(date -r "$dl" "+%F %H:%M")  (in $(( (dl - $(date +%s)) / 60 )) min)"; else echo "auto off at : NOT SCHEDULED (old enable script?)"; fi
+if [ -n "$dl" ]; then echo "auto off at : $(date -r "$dl" "+%F %H:%M")  (in $(( (dl - $(date +%s)) / 60 )) min; each ra command moves it to 2 h from then)"; else echo "auto off at : NOT SCHEDULED (old enable script?)"; fi
+if [ -n "$cap" ]; then echo "hard limit  : $(date -r "$cap" "+%F %H:%M")"; elif [ -n "$dl" ]; then echo "hard limit  : = auto off (older enable script: ra cannot move it)"; fi
 w=$(sed -n "s/was_on=//p" "$D/state" 2>/dev/null)
 if [ "$w" = 1 ]; then w="yes (stays on after off)"; elif [ "$w" = 0 ]; then w=no; else w=unknown; fi; echo "SSH on before: $w"
 echo "tunnel      : $(pgrep -f tcp@a.pinggy.io >/dev/null && echo running || echo no)"
 echo "macOS       : $(sw_vers -productVersion)"' sh
     fi;;
   extend)
-    need_pin; h="${1:-2}"
+    # Keep it on for N hours from now even if no command runs (a long wait, an overnight update).
+    need_pin; h="${1:-4}"
     [[ "$h" =~ ^[0-9]+$ ]] && [ "$h" -ge 1 ] && [ "$h" -le 12 ] || { echo "hours must be 1-12"; exit 2; }
-    if [ "$(os_of)" = Windows ]; then
-      run_script "\$at = (Get-Date).AddHours($h)
-Set-ScheduledTask -TaskName RemoteAssist-AutoOff -Trigger (New-ScheduledTaskTrigger -Once -At \$at) | Out-Null
-Set-Content -Path (Join-Path \$env:ProgramData 'ssh\remote-assist-deadline.txt') -Value \$at.ToString('o') -Encoding ascii
-'auto off moved to ' + \$at.ToString('yyyy-MM-dd HH:mm')" ps
-    else
-      echo "On a Mac the helper can only bring auto-off forward (by design: extending needs the owner's password)."
-      echo "Ask them to run the enable command again; that resets auto-off to 4 hours from now."
-      exit 1
-    fi;;
+    k=$(kind_for) || exit 1
+    if [ "$k" = ps ]; then out=$(run_script "$(keep_ps $((h * 60)))" ps); else out=$(run_script "$(keep_sh $((h * 60)))" sh); fi
+    u=$(printf '%s\n' "$out" | tr -d '\r' | sed -n 's/^until=//p'); c=$(printf '%s\n' "$out" | tr -d '\r' | sed -n 's/^cap=//p')
+    if [ -z "$u" ]; then echo "no auto-off found on the remote: run ra status"; exit 1; fi
+    echo "auto off at : $u"
+    if [ -z "$c" ]; then
+      echo "This computer was turned on by an older enable script, so auto-off cannot be moved later."
+      echo "Ask the owner to run the enable command again."; exit 1
+    fi
+    echo "hard limit  : $c"
+    [ "$u" = "$c" ] && echo "Reached the hard limit. To keep going past it, ask the owner to run the enable command again (a new 12 h limit)."
+    exit 0;;
   off)
     need_pin
     if [ "$(os_of)" = Windows ]; then
@@ -219,6 +283,6 @@ else { "no auto-off task; running disable.ps1 directly"; irm https://daiyuanhao.
     fi
     echo "Confirm later: ra check should fail (connection refused / timeout).";;
   log) f=$(logfile); echo "$f"; ls -1 "$RA_HOME/logs/$id" 2>/dev/null | sed 's/^/  /';;
-  forget) ssh-keygen -R "$khost" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old" "$RA_HOME/os/$id" "$RA_HOME/moved/$id" "$RA_HOME/moved/.asked_$id"; echo "forgot $khost";;
+  forget) ssh-keygen -R "$khost" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old" "$RA_HOME/os/$id" "$RA_HOME/moved/$id" "$RA_HOME/beat/$id"; echo "forgot $khost";;
   *) usage;;
 esac

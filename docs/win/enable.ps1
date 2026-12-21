@@ -1,15 +1,17 @@
 # Remote Assist - enable SSH on Windows: key login only, password login off,
-# turns itself off automatically after $Hours hours.
+# turns itself off automatically once unused for $IdleHours hours, and after $MaxHours hours at the latest.
 # Run elevated:  irm https://daiyuanhao.github.io/remote-assist/win/enable.ps1 | iex
 $ErrorActionPreference = 'Stop'
 $Site = 'https://daiyuanhao.github.io/remote-assist'
 $PubKey = 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDLqYWGYCPVL+ZH6OLpO8RxXK4n4MJfU1Vy15n2kYptRr0DoI7UW4q0+Bf5pB0t8aXNH96qvpb5j6QEXMMWjAehQn61sofvVGOiRbFG2FgwPl+yxEMjt3TAGuoSq+81ctxyrrARBgdwOn78VUAEpNTO0Jdzqqt2txUg56QUU/03azR0DYwmC4gHKAJlM0fER3bG04PhK0m9SJjkS80ncFxfp5ItlZh6oZiOjaiIZ2fq72T5VF63+jWo7amuvclpD27S27njUdbjchTnU8JKJcYZ8s8S1QXcNjpdsVnZwNkPHtAkUnrvnwDOYVpkpUMpvFeQNpgpAiiZFVKUYHz9WGLuw+h9IxnCOto5Wq1MzyI+F/WAy24WaOASvuVhPZiEL4YelP66g5xr4Bcjv3NdHkI0Eu6xcuXfupzy54LxfKCHDpl2K3PIAgQqB/DIkTbEralJxmv+iO7cpw4ukjESK6Eq+fJrWubNO8Bj7fLhiVof+6c90TF9QApWrNeNiJZjCgk= remote-assist'
-$Hours = 4
+$IdleHours = 2   # off this long after the helper's last command (its `ra` moves the time on each use)
+$MaxHours = 12   # hard limit: `ra` never moves auto-off past this; only running this script again resets it
 $SshDir = Join-Path $env:ProgramData 'ssh'
 $RuleName = 'RemoteAssist-SSH'
 $TaskName = 'RemoteAssist-AutoOff'
 $StateFile = Join-Path $SshDir 'remote-assist-state.txt'
 $DeadlineFile = Join-Path $SshDir 'remote-assist-deadline.txt'
+$CapFile = Join-Path $SshDir 'remote-assist-cap.txt'
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
@@ -57,16 +59,20 @@ Add-Key (Join-Path $env:USERPROFILE '.ssh\authorized_keys') $false
 
 # Auto off: a one-shot SYSTEM task runs the disable script later. It also runs
 # on battery, and runs as soon as possible if the PC was asleep or off at that time.
+# The helper's `ra` moves the task to $IdleHours hours after its latest command, never past the
+# hard limit in remote-assist-cap.txt, so a session in use stays on and an idle one goes off.
 $autoOff = 'not scheduled'
 try {
   $off = Join-Path $SshDir 'remote-assist-disable.ps1'
   Invoke-WebRequest -UseBasicParsing -Uri ($Site + '/win/disable.ps1') -OutFile $off
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + $off + '" "' + $env:USERPROFILE + '"')
-  $at = (Get-Date).AddHours($Hours)
+  $at = (Get-Date).AddHours($IdleHours)
+  $cap = (Get-Date).AddHours($MaxHours)
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
   Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-  $autoOff = $at.ToString('yyyy-MM-dd HH:mm')
   Set-Content -Path $DeadlineFile -Value $at.ToString('o') -Encoding ascii
+  Set-Content -Path $CapFile -Value $cap.ToString('o') -Encoding ascii
+  $autoOff = 'after ' + $IdleHours + ' h without use, by ' + $cap.ToString('yyyy-MM-dd HH:mm') + ' at the latest'
 } catch { Write-Host ('Auto off could not be scheduled: ' + $_.Exception.Message) -ForegroundColor Yellow }
 
 $keygen = Join-Path $env:WINDIR 'System32\OpenSSH\ssh-keygen.exe'
@@ -77,7 +83,7 @@ Write-Host 'Remote Assist SSH is ON (key only, password login off).' -Foreground
 Write-Host ('  user        : ' + $env:USERNAME)
 Write-Host ('  host        : ' + ($ips -join ', '))
 Write-Host ('  fingerprint : ' + $fp)
-Write-Host ('  auto off at : ' + $autoOff)
+Write-Host ('  auto off    : ' + $autoOff)
 Write-Host '  Send the user, host and fingerprint lines to the person helping you.'
 
 # Elevating with another admin account (a standard user typing an admin password)

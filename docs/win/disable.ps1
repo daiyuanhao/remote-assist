@@ -27,7 +27,7 @@ if ($prev.StartType -eq 'none') { $prev.StartType = 'Disabled' }
 
 Remove-NetFirewallRule -Name 'RemoteAssist-SSH' -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName 'RemoteAssist-AutoOff' -Confirm:$false -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $SshDir 'remote-assist-tunnel_key*'), $StateFile, (Join-Path $SshDir 'remote-assist-deadline.txt'), (Join-Path $SshDir 'remote-assist-tunnel.txt') -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $SshDir 'remote-assist-tunnel_key*'), $StateFile, (Join-Path $SshDir 'remote-assist-deadline.txt'), (Join-Path $SshDir 'remote-assist-cap.txt'), (Join-Path $SshDir 'remote-assist-tunnel.txt') -Force -ErrorAction SilentlyContinue
 # Stop any Pinggy tunnel started by tunnel.ps1.
 Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'a\.pinggy\.io' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 

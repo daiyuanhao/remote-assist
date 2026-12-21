@@ -13,7 +13,7 @@ if [ -f "$AK" ]; then
   grep -v ' remote-assist$' "$AK" > "$AK.tmp" || true
   cat "$AK.tmp" > "$AK" && rm -f "$AK.tmp"
 fi
-rm -f "$TARGET_HOME/.remote-assist-off"
+rm -f "$TARGET_HOME/.remote-assist-off" "$TARGET_HOME/.remote-assist-until"
 was_on=0; grep -qx 'was_on=1' "$DIR/state" 2>/dev/null && was_on=1
 
 [ -n "$SUDO" ] && echo "macOS will ask for your login password (typing is not shown)."
