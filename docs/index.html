@@ -28,6 +28,9 @@
   .off h2 { color:var(--muted); }
   .note { color:var(--muted); font-size:13px; margin:12px 0 0; }
   .faq p { margin:0 0 8px; }
+  .foot { color:var(--muted); font-size:13px; text-align:center; margin:24px 0 0; }
+  .foot a { color:var(--accent); text-decoration:none; }
+  .foot a:hover { text-decoration:underline; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -97,6 +100,8 @@
     <p><b>会一直开着吗？</b>不会。协助的人 2 小时没有操作就自动关闭；一直在用也最多开 12 小时。到时间时电脑在睡眠或关机，也会在醒来或开机后立刻关闭。你随时可以运行「关闭」命令提前结束。</p>
     <p><b>别人能借此登录吗？</b>不能。只有协助者那一把密钥能登录，密码登录在开启期间是关闭的。</p>
   </div>
+
+  <p class="foot">想看看命令具体做了什么？所有脚本都公开在 <a href="https://github.com/daiyuanhao/remote-assist" target="_blank" rel="noopener">GitHub 仓库 daiyuanhao/remote-assist</a>。</p>
 
 </main>
 <script>
