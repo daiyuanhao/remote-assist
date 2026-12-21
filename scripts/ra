@@ -211,6 +211,8 @@ case "$cmd" in
   diag)
     need_pin; k=$(kind_for) || exit 1; d="$DIAG/$( [ "$k" = ps ] && echo win || echo mac )"; ext=$( [ "$k" = ps ] && echo ps1 || echo sh )
     topic="${1:-}"
+    # Topic names are plain words: no path can lead outside the diag folder.
+    [[ "$topic" =~ ^[a-z0-9_-]*$ ]] || { echo "bad topic name '$topic'"; exit 2; }
     if [ -z "$topic" ] || [ ! -f "$d/$topic.$ext" ]; then
       [ -n "$topic" ] && echo "no topic '$topic'."
       echo "topics for $(os_of):"; for f in "$d"/*."$ext"; do n=$(basename "$f" ."$ext"); printf '  %-10s %s\n' "$n" "$(sed -n '1s/^# *//p' "$f")"; done

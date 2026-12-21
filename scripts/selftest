@@ -67,6 +67,7 @@ if [ -n "$PWSH" ]; then
 else echo "  skip  ps (no pwsh)"; fi
 "$RA" diag "$T" >"$W/res" 2>&1; t "diag lists topics" has overview
 "$RA" diag "$T" network >"$W/res" 2>&1; t "diag network runs" has '== Tests'
+t "diag refuses a path as topic"    bash -c "! '$RA' diag $T ../diag/mac/network"
 echo payload > "$W/f.txt"
 t "push"                      "$RA" push "$T" "$W/f.txt" "$W/pushed.txt"
 t "pull"                      "$RA" pull "$T" "$W/pushed.txt" "$W/pulled.txt"

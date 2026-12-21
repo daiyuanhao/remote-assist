@@ -23,6 +23,8 @@ D=$(mktemp -d "${TMPDIR:-/tmp}/remote-assist-tunnel.XXXXXX")
 cur=; old=; pend=; n=0; fails=0; up_at=0; next_try=0
 alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 noise() { grep -v 'post-quantum\|store now, decrypt later\|may need to be upgraded\|openssh.com/pq\|Permanently added'; }
+# Put a ready-made ra check line on the clipboard; succeeds if that worked.
+copy_line() { echo "ra check $(whoami)@$1 $FP" | pbcopy 2>/dev/null; }
 lines() {
   echo "  user        : $(whoami)"
   echo "  host        : $1"
@@ -48,7 +50,8 @@ while ready; do
       if [ "$n" = 1 ]; then
         echo "Remote Assist tunnel is ON."
         lines "$addr"
-        echo "  Send these three lines to the person helping you."
+        if copy_line "$addr"; then echo "  Copied to the clipboard. Paste it into a chat to the person helping you."
+        else echo "  Send these three lines to the person helping you."; fi
         echo "  Keep this window open: the address renews itself and the helper follows it."
       elif alive "$cur"; then
         echo "Tunnel address renewed at $(date +%H:%M). The helper follows it automatically; nothing to send."
@@ -56,6 +59,7 @@ while ready; do
       else
         echo "The tunnel was interrupted. Send these three lines to the person helping you again."
         lines "$addr"
+        copy_line "$addr" && echo "  Copied to the clipboard again. Paste it into the chat."
       fi
       alive "$old" && kill "$old"
       old=$cur; cur=$pend; pend=; up_at=$now; fails=0

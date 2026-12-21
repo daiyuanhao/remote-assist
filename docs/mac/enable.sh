@@ -88,7 +88,11 @@ if nc -z -G 2 127.0.0.1 22 2>/dev/null; then
   echo "  host        : $(ifconfig | awk '/inet / && $2 !~ /^(127\.|169\.254\.)/ {printf "%s ", $2}')"
   echo "  fingerprint : $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')"
   echo "  auto off    : $AUTO_OFF"
-  echo "  Send the user, host and fingerprint lines to the person helping you."
+  # One ready-made ra check line per address on the clipboard, so nothing has to be retyped or screenshotted.
+  fp=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
+  for ip in $(ifconfig | awk '/inet / && $2 !~ /^(127\.|169\.254\.)/ {print $2}'); do echo "ra check $(whoami)@$ip $fp"; done | pbcopy 2>/dev/null \
+    && echo "  Copied to the clipboard. Paste it into a chat to the person helping you." \
+    || echo "  Send the user, host and fingerprint lines to the person helping you."
 else
   echo ""
   echo "Remote Login did not start. Open System Settings > General > Sharing and turn on Remote Login, then run this again."

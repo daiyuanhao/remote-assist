@@ -37,6 +37,21 @@ description: 远程协助排障：让对方的 Windows 或 Mac 一键开启只�
 6. 结束：`ra off <t>` 远程关闭（Windows 立即触发自动关闭任务；Mac 一分钟内由自动关闭任务执行），连接随之断开。也可以让对方运行页面上的「关闭」命令。之后再 `ra check` 应当连不上，以此确认已关闭。
 7. 收尾：按会话日志（`ra log <t>`）给用户一份结论：现象、原因、做了哪些改动、对方后续要注意什么。
 
+## 免确认的只读命令
+
+`ra status`、`ra diag`、`ra log` 只读取信息（`status` 和 `diag` 会顺带把自动关闭时间往后推），可以让 agent 不逐条询问；`run`、`ps`、`sh`、`push`、`off`、`shell` 会改动对方电脑，`pull` 会写本机文件，`check` 是信任新主机的一步，这些都保持逐条确认。调用时统一写成 `~/.agents/skills/remote-assist/scripts/ra ...`，规则才能匹配上。
+
+各 agent 的放行规则各管各的，没有共用的地方，需要用户本人在各自的配置里加：
+
+- Claude Code（`~/.claude/settings.json` 的 `permissions.allow`）：
+  ```json
+  "Bash(~/.agents/skills/remote-assist/scripts/ra status:*)",
+  "Bash(~/.agents/skills/remote-assist/scripts/ra diag:*)",
+  "Bash(~/.agents/skills/remote-assist/scripts/ra log:*)"
+  ```
+- Codex：看 `~/.codex/config.toml` 的 `approval_policy`；为 `never` 时本来就不询问，不需要加。需要逐条规则时写在 `~/.codex/rules/*.rules`，如 `prefix_rule(pattern=["~/.agents/skills/remote-assist/scripts/ra", "status"], decision="allow")`。
+- Cursor：`~/.cursor/cli-config.json` 的 `permissions.allow` 按命令放行（`Shell(...)`）；若只能按命令名匹配，会把 `run`、`off` 一起放开，这种情况下不要加。
+
 ## 常用诊断（诊断包之外）
 
 Windows 打印：`Get-Printer`、`Get-PrintJob`、`Get-CimInstance Win32_Printer`（DetectedErrorState）、`Get-WinEvent Microsoft-Windows-PrintService/Admin`、`C:\Windows\INF\setupapi.dev.log`、待重启标记 `HKLM:\...\WindowsUpdate\Auto Update\RebootRequired`。

@@ -51,14 +51,14 @@
         <li>点右边「复制」。</li>
         <li>按 <kbd>Win</kbd> + <kbd>R</kbd>，粘贴。</li>
         <li>按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Enter</kbd>（以管理员身份运行），弹窗点「是」。</li>
-        <li>窗口出现绿色 <b>Remote Assist SSH is ON</b>，把 user、host、fingerprint 三行发给协助你的人。</li>
+        <li>窗口出现绿色 <b>Remote Assist SSH is ON</b>，这时连接信息已经自动复制好，直接粘贴到聊天里发给协助你的人（没有提示「Copied」时，再把 user、host、fingerprint 三行发过去）。</li>
       </ol>
       <div class="cmd"><code class="line" data-cmd="win-enable"></code><button class="copy">复制</button></div>
       <p class="note">第一次会安装 Windows 自带的 OpenSSH 服务，可能要几分钟。如果提示 Not running as administrator：右键「开始」按钮 →「终端(管理员)」或「Windows PowerShell(管理员)」，粘贴后回车。</p>
     </div>
     <div class="card">
       <h2>不在同一个网络时（跨网络）</h2>
-      <p>用这条代替上面的开启命令，操作方式相同。它先开启 SSH，再通过 Pinggy 打一条加密隧道。窗口出现绿色 <b>Remote Assist tunnel is ON</b> 后，把 user、host、fingerprint 三行发给协助你的人。<b>这个窗口要一直开着</b>，关掉窗口隧道就断开。</p>
+      <p>用这条代替上面的开启命令，操作方式相同。它先开启 SSH，再通过 Pinggy 打一条加密隧道。窗口出现绿色 <b>Remote Assist tunnel is ON</b> 后，连接信息已经自动复制好，直接粘贴到聊天里发给协助你的人。<b>这个窗口要一直开着</b>，关掉窗口隧道就断开。</p>
       <div class="cmd"><code class="line" data-cmd="win-tunnel"></code><button class="copy">复制</button></div>
       <p class="note">保持窗口开着即可：隧道地址每 30 分钟自动续期，协助者那边会自动跟上，一般不用再发。只有窗口提示 <b>Send these three lines ... again</b> 时才需要重新发一次。即使走隧道，也只有协助者的密钥能登录。</p>
     </div>
@@ -76,14 +76,14 @@
         <li>点右边「复制」。</li>
         <li>按 <kbd>⌘</kbd> + <kbd>空格</kbd>，输入「终端」回车打开。</li>
         <li>粘贴后回车，按提示输入开机密码（输入时不显示，正常）。</li>
-        <li>出现 <b>Remote Assist SSH is ON</b>，把 user、host、fingerprint 三行发给协助你的人。</li>
+        <li>出现 <b>Remote Assist SSH is ON</b>，这时连接信息已经自动复制好，直接粘贴到聊天里发给协助你的人（没有提示「Copied」时，再把 user、host、fingerprint 三行发过去）。</li>
       </ol>
       <div class="cmd"><code class="line" data-cmd="mac-enable"></code><button class="copy">复制</button></div>
       <p class="note">如果提示没能启动，打开「系统设置 → 通用 → 共享」，手动打开「远程登录」后再运行一次。</p>
     </div>
     <div class="card">
       <h2>不在同一个网络时（跨网络）</h2>
-      <p>用这条代替上面的开启命令。它先开启 SSH，再通过 Pinggy 打一条加密隧道。出现 <b>Remote Assist tunnel is ON</b> 后，把 user、host、fingerprint 三行发给协助你的人。<b>终端窗口要一直开着</b>，按 <kbd>Ctrl</kbd> + <kbd>C</kbd> 或关掉窗口隧道就断开。</p>
+      <p>用这条代替上面的开启命令。它先开启 SSH，再通过 Pinggy 打一条加密隧道。出现 <b>Remote Assist tunnel is ON</b> 后，连接信息已经自动复制好，直接粘贴到聊天里发给协助你的人。<b>终端窗口要一直开着</b>，按 <kbd>Ctrl</kbd> + <kbd>C</kbd> 或关掉窗口隧道就断开。</p>
       <div class="cmd"><code class="line" data-cmd="mac-tunnel"></code><button class="copy">复制</button></div>
       <p class="note">保持窗口开着即可：隧道地址每 30 分钟自动续期，协助者那边会自动跟上，一般不用再发。只有窗口提示 <b>Send these three lines ... again</b> 时才需要重新发一次。即使走隧道，也只有协助者的密钥能登录。</p>
     </div>

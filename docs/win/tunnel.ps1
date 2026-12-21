@@ -41,6 +41,10 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $sshArgs = '-n -T -p 443 -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o IdentitiesOnly=yes -i "' + $tkey + '" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -R0:localhost:22 tcp@a.pinggy.io'
 $noise = 'post-quantum|store now, decrypt later|may need to be upgraded|openssh.com/pq|Permanently added'
 function Test-Alive($p) { return [bool]($p -and -not $p.HasExited) }
+# Put a ready-made `ra check` line on the clipboard; true if that worked.
+function Copy-Line($addr) {
+  try { Set-Clipboard -Value ('ra check ' + $env:USERNAME + '@' + $addr + ' ' + $fp); return $true } catch { return $false }
+}
 function Write-Lines($addr) {
   Write-Host ('  user        : ' + $env:USERNAME)
   Write-Host ('  host        : ' + $addr)
@@ -64,7 +68,8 @@ try {
         if ($n -eq 1) {
           Write-Host 'Remote Assist tunnel is ON.' -ForegroundColor Green
           Write-Lines $addr
-          Write-Host '  Send these three lines to the person helping you.'
+          if (Copy-Line $addr) { Write-Host '  Copied to the clipboard. Paste it into a chat to the person helping you.' -ForegroundColor Green }
+          else { Write-Host '  Send these three lines to the person helping you.' }
           Write-Host '  Keep this window open: the address renews itself and the helper follows it.'
         } elseif (Test-Alive $cur) {
           Write-Host ('Tunnel address renewed at ' + $now.ToString('HH:mm') + '. The helper follows it automatically; nothing to send.') -ForegroundColor Green
@@ -72,6 +77,7 @@ try {
         } else {
           Write-Host 'The tunnel was interrupted. Send these three lines to the person helping you again.' -ForegroundColor Yellow
           Write-Lines $addr
+          if (Copy-Line $addr) { Write-Host '  Copied to the clipboard again. Paste it into the chat.' -ForegroundColor Green }
         }
         if (Test-Alive $old) { Stop-Process -Id $old.Id -Force -ErrorAction SilentlyContinue }
         $old = $cur; $cur = $pend; $pend = $null; $upAt = $now; $fails = 0

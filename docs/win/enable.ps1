@@ -84,7 +84,13 @@ Write-Host ('  user        : ' + $env:USERNAME)
 Write-Host ('  host        : ' + ($ips -join ', '))
 Write-Host ('  fingerprint : ' + $fp)
 Write-Host ('  auto off    : ' + $autoOff)
-Write-Host '  Send the user, host and fingerprint lines to the person helping you.'
+# One ready-made `ra check` line per address on the clipboard, so nothing has to be retyped or screenshotted.
+$who = $env:USERNAME; if ($who -match ' ') { $who = '"' + $who }
+$tail = $(if ($who.StartsWith('"')) { '" ' } else { ' ' }) + $fp
+$msg = (@($ips) | ForEach-Object { 'ra check ' + $who + '@' + $_ + $tail }) -join "`r`n"
+$copied = $false; try { Set-Clipboard -Value $msg; $copied = $true } catch {}
+if ($copied) { Write-Host '  Copied to the clipboard. Paste it into a chat to the person helping you.' -ForegroundColor Green }
+else { Write-Host '  Send the user, host and fingerprint lines to the person helping you.' }
 
 # Elevating with another admin account (a standard user typing an admin password)
 # makes USERNAME that admin account, not the person at the screen. Say so.
