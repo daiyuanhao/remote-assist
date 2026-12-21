@@ -57,7 +57,7 @@
       <h2>不在同一个网络时（跨网络）</h2>
       <p>用这条代替上面的开启命令，操作方式相同。它先开启 SSH，再通过 Pinggy 打一条加密隧道。窗口出现绿色 <b>Remote Assist tunnel is ON</b> 后，把 user、host、fingerprint 三行发给协助你的人。<b>这个窗口要一直开着</b>，关掉窗口隧道就断开。</p>
       <div class="cmd"><code class="line" data-cmd="win-tunnel"></code><button class="copy">复制</button></div>
-      <p class="note">隧道地址最长保持 60 分钟，断开后会自动重连，但地址会变，需要重新发一次。即使走隧道，也只有协助者的密钥能登录。</p>
+      <p class="note">保持窗口开着即可：隧道地址每 30 分钟自动续期，协助者那边会自动跟上，一般不用再发。只有窗口提示 <b>Send these three lines ... again</b> 时才需要重新发一次。即使走隧道，也只有协助者的密钥能登录。</p>
     </div>
     <div class="card off">
       <h2>用完后关闭</h2>
@@ -82,7 +82,7 @@
       <h2>不在同一个网络时（跨网络）</h2>
       <p>用这条代替上面的开启命令。它先开启 SSH，再通过 Pinggy 打一条加密隧道。出现 <b>Remote Assist tunnel is ON</b> 后，把 user、host、fingerprint 三行发给协助你的人。<b>终端窗口要一直开着</b>，按 <kbd>Ctrl</kbd> + <kbd>C</kbd> 或关掉窗口隧道就断开。</p>
       <div class="cmd"><code class="line" data-cmd="mac-tunnel"></code><button class="copy">复制</button></div>
-      <p class="note">隧道地址最长保持 60 分钟，断开后会自动重连，但地址会变，需要重新发一次。即使走隧道，也只有协助者的密钥能登录。</p>
+      <p class="note">保持窗口开着即可：隧道地址每 30 分钟自动续期，协助者那边会自动跟上，一般不用再发。只有窗口提示 <b>Send these three lines ... again</b> 时才需要重新发一次。即使走隧道，也只有协助者的密钥能登录。</p>
     </div>
     <div class="card off">
       <h2>用完后关闭</h2>

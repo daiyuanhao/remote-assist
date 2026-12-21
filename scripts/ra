@@ -18,6 +18,10 @@
 #
 # Host keys are pinned in $RA_HOME/known_hosts (default ~/.cache/remote-assist), never ~/.ssh,
 # so a reused LAN IP or Pinggy address belonging to another computer cannot clash or slip in.
+#
+# A Pinggy address lasts 60 minutes. The remote opens the next tunnel 30 minutes early and
+# publishes its address; ra reads it over the tunnel that still works and moves there, so the
+# address you were first given keeps working. The new address must present the pinned host key.
 set -uo pipefail
 RA_HOME="${RA_HOME:-$HOME/.cache/remote-assist}"
 RA_KEY="${RA_KEY:-$HOME/.ssh/id_rsa}"
@@ -31,10 +35,21 @@ shift 2
 port=22
 if [[ "$target" =~ ^(.+):([0-9]+)$ ]]; then target="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"; fi
 [[ "$target" == *@* ]] || { echo "target must be user@host[:port]"; exit 2; }
-host="${target#*@}"
+user="${target%@*}"; host="${target#*@}"
+mkdir -p "$RA_HOME/os" "$RA_HOME/logs" "$RA_HOME/moved" && touch "$KH" && chmod 700 "$RA_HOME"
+# A check with a fingerprint introduces an address afresh; anything else follows earlier moves.
+if [ "$cmd" = check ] && [ -n "${1:-}" ]; then
+  rm -f "$RA_HOME/moved/${host}_${port}"
+else
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    to=$(cat "$RA_HOME/moved/${host}_${port}" 2>/dev/null) || break
+    [[ "$to" =~ ^([A-Za-z0-9.-]+):([0-9]+)$ ]] || break
+    host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
+  done
+fi
+target="$user@$host"
 khost="$host"; [ "$port" = 22 ] || khost="[$host]:$port"
 id="${host}_${port}"
-mkdir -p "$RA_HOME/os" "$RA_HOME/logs" && touch "$KH" && chmod 700 "$RA_HOME"
 
 OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -o UserKnownHostsFile="$KH"
       -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ServerAliveInterval=15)
@@ -46,6 +61,40 @@ pinned() { ssh-keygen -F "$khost" -f "$KH" >/dev/null 2>&1; }
 need_pin() { pinned || { echo "host key not pinned yet: run  ra check $target$( [ "$port" = 22 ] || echo ":$port") <fingerprint>  first"; exit 1; }; }
 os_of() { cat "$RA_HOME/os/$id" 2>/dev/null; }
 logfile() { mkdir -p "$RA_HOME/logs/$id"; echo "$RA_HOME/logs/$id/$(date +%F).log"; }
+
+# Move to the remote's newest tunnel address, if it published one. Asked at most every 5 minutes.
+follow_tunnel() {
+  [[ "$host" == *pinggy* || -n "${RA_FOLLOW:-}" ]] || return 0
+  pinned || return 0
+  local stamp="$RA_HOME/moved/.asked_$id" where new nhost nport nkh key
+  [ -z "$(find "$stamp" -mmin -5 2>/dev/null)" ] || return 0
+  case "$(os_of)" in
+    Windows) where='type "%ProgramData%\ssh\remote-assist-tunnel.txt" 2>nul';;
+    macOS) where='cat ~/.remote-assist-tunnel 2>/dev/null';;
+    *) return 0;;
+  esac
+  new=$("${SSH[@]}" "$target" "$where" 2>/dev/null | tr -d '\r' | head -1) || return 0
+  touch "$stamp"
+  [[ "$new" =~ ^([A-Za-z0-9.-]+):([0-9]+)$ ]] || return 0
+  nhost="${BASH_REMATCH[1]}"; nport="${BASH_REMATCH[2]}"
+  [ "$nhost:$nport" != "$host:$port" ] || return 0
+  # Trust the new address only if it presents the key already pinned for this computer.
+  nkh="[$nhost]:$nport"
+  key=$(ssh-keygen -F "$khost" -f "$KH" 2>/dev/null | grep -v '^#' | head -1 | cut -d' ' -f2-)
+  [ -n "$key" ] || return 0
+  ssh-keygen -R "$nkh" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old"
+  printf '%s %s\n' "$nkh" "$key" >> "$KH"
+  if ! ssh -p "$nport" "${OPTS[@]}" "$user@$nhost" exit >/dev/null 2>&1; then
+    ssh-keygen -R "$nkh" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old"
+    echo "ra: the remote published a new tunnel address ($new) but it did not answer with the pinned key; staying on $host:$port" >&2
+    return 0
+  fi
+  echo "$new" > "$RA_HOME/moved/$id"
+  cp "$RA_HOME/os/$id" "$RA_HOME/os/${nhost}_${nport}" 2>/dev/null
+  echo "ra: tunnel address renewed, now using $new" >&2
+  host="$nhost"; port="$nport"; target="$user@$host"; khost="$nkh"; id="${host}_${port}"
+  SSH=(ssh -p "$port" "${OPTS[@]}"); SCP=(scp -P "$port" -r "${OPTS[@]}")
+}
 
 # Run $1 (script text) remotely with shell $2 (ps|sh); log script and output.
 run_script() {
@@ -81,6 +130,7 @@ $body"
 script_text() { if [ $# -gt 0 ]; then printf '%s' "$*"; else cat; fi; }
 kind_for() { case "$(os_of)" in Windows) echo ps;; macOS) echo sh;; *) echo "unknown remote OS: run ra check first" >&2; exit 1;; esac; }
 
+case "$cmd" in check|forget|log) ;; *) follow_tunnel;; esac
 case "$cmd" in
   check)
     fp="${1:-}"
@@ -169,6 +219,6 @@ else { "no auto-off task; running disable.ps1 directly"; irm https://daiyuanhao.
     fi
     echo "Confirm later: ra check should fail (connection refused / timeout).";;
   log) f=$(logfile); echo "$f"; ls -1 "$RA_HOME/logs/$id" 2>/dev/null | sed 's/^/  /';;
-  forget) ssh-keygen -R "$khost" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old" "$RA_HOME/os/$id"; echo "forgot $khost";;
+  forget) ssh-keygen -R "$khost" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old" "$RA_HOME/os/$id" "$RA_HOME/moved/$id" "$RA_HOME/moved/.asked_$id"; echo "forgot $khost";;
   *) usage;;
 esac

@@ -29,6 +29,7 @@ else
 fi
 $SUDO rm -rf "$DIR"
 $SUDO pkill -f 'tcp@a.pinggy.io' 2>/dev/null || true
+rm -f "$HOME/.remote-assist-tunnel"
 echo "$msg"
 # Last: when the auto-off job runs this, bootout ends the job (and this script).
 if [ -f "$PLIST" ]; then $SUDO rm -f "$PLIST"; $SUDO launchctl bootout system/com.remote-assist.autooff 2>/dev/null || true; fi

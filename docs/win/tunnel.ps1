@@ -2,6 +2,9 @@
 # Run elevated AFTER enable.ps1:  irm https://daiyuanhao.github.io/remote-assist/win/tunnel.ps1 | iex
 # Safety: refuses unless Remote Assist SSH is on (key only, password off, auto-off set).
 # The tunnel stops when this window is closed, when SSH is turned off, or at auto-off time.
+# Pinggy drops a free tunnel after 60 minutes and the next one gets a new address. To keep the
+# helper connected, a second tunnel is opened every 30 minutes while the previous one still works,
+# and its address is written to ProgramData\ssh\remote-assist-tunnel.txt, where the helper's `ra` reads it.
 $ErrorActionPreference = 'Stop'
 $SshDir = Join-Path $env:ProgramData 'ssh'
 $TaskName = 'RemoteAssist-AutoOff'
@@ -31,25 +34,66 @@ $tkey = Join-Path $SshDir 'remote-assist-tunnel_key'
 if (-not (Test-Path $tkey)) { & $keygen -q -t ed25519 -N '""' -C remote-assist-tunnel -f $tkey | Out-Null }
 icacls $tkey /inheritance:r /grant ($env:USERNAME + ':F') /grant 'SYSTEM:F' /grant 'Administrators:F' | Out-Null
 
-# PowerShell 5.1 turns native stderr into errors under 2>&1; do not stop on them.
+$Rotate = 1800
+$state = Join-Path $SshDir 'remote-assist-tunnel.txt'
+$logDir = Join-Path $env:TEMP ('remote-assist-tunnel-' + $PID)
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$sshArgs = '-n -T -p 443 -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o IdentitiesOnly=yes -i "' + $tkey + '" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -R0:localhost:22 tcp@a.pinggy.io'
+$noise = 'post-quantum|store now, decrypt later|may need to be upgraded|openssh.com/pq|Permanently added'
+function Test-Alive($p) { return [bool]($p -and -not $p.HasExited) }
+function Write-Lines($addr) {
+  Write-Host ('  user        : ' + $env:USERNAME)
+  Write-Host ('  host        : ' + $addr)
+  Write-Host ('  fingerprint : ' + $fp)
+}
+$cur = $null; $old = $null; $pend = $null; $n = 0; $fails = 0
+$upAt = [datetime]::MinValue; $nextTry = [datetime]::MinValue
+
 $ErrorActionPreference = 'Continue'
 Write-Host 'Opening tunnel... keep this window open. Close it to stop the tunnel.'
-while (Test-Ready) {
-  & $ssh -T -p 443 -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o IdentitiesOnly=yes -i $tkey -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -R0:localhost:22 tcp@a.pinggy.io 2>&1 | ForEach-Object {
-    if ("$_" -match 'tcp://([^\s:]+):(\d+)') {
-      Write-Host ''
-      Write-Host 'Remote Assist tunnel is ON.' -ForegroundColor Green
-      Write-Host ('  user        : ' + $env:USERNAME)
-      Write-Host ('  host        : ' + $Matches[1] + ':' + $Matches[2])
-      Write-Host ('  fingerprint : ' + $fp)
-      Write-Host '  Send these three lines to the person helping you. The address lasts up to 60 minutes.'
-    } elseif ("$_" -notmatch 'post-quantum|store now, decrypt later|may need to be upgraded|openssh.com/pq') {
-      Write-Host ('  [ssh] ' + "$_") -ForegroundColor DarkGray
+try {
+  while (Test-Ready) {
+    $now = Get-Date
+    if ($pend) {
+      $log = Join-Path $logDir "$n"
+      $text = @(Get-Content -Path ($log + '.out'), ($log + '.err') -ErrorAction SilentlyContinue)
+      $hit = $text | Where-Object { "$_" -match 'tcp://[^\s:]+:\d+' } | Select-Object -First 1
+      if ($hit -and "$hit" -match 'tcp://([^\s:]+):(\d+)') {
+        $addr = $Matches[1] + ':' + $Matches[2]
+        Write-Host ''
+        if ($n -eq 1) {
+          Write-Host 'Remote Assist tunnel is ON.' -ForegroundColor Green
+          Write-Lines $addr
+          Write-Host '  Send these three lines to the person helping you.'
+          Write-Host '  Keep this window open: the address renews itself and the helper follows it.'
+        } elseif (Test-Alive $cur) {
+          Write-Host ('Tunnel address renewed at ' + $now.ToString('HH:mm') + '. The helper follows it automatically; nothing to send.') -ForegroundColor Green
+          Write-Lines $addr
+        } else {
+          Write-Host 'The tunnel was interrupted. Send these three lines to the person helping you again.' -ForegroundColor Yellow
+          Write-Lines $addr
+        }
+        if (Test-Alive $old) { Stop-Process -Id $old.Id -Force -ErrorAction SilentlyContinue }
+        $old = $cur; $cur = $pend; $pend = $null; $upAt = $now; $fails = 0
+        Set-Content -Path $state -Value $addr -Encoding ascii
+      } elseif ($pend.HasExited) {
+        $text | Where-Object { "$_" -notmatch $noise } | ForEach-Object { Write-Host ('  [ssh] ' + "$_") -ForegroundColor DarkGray }
+        $pend = $null; $fails++
+        $wait = [Math]::Min(300, 5 * [Math]::Pow(2, [Math]::Min($fails, 7) - 1))
+        $nextTry = $now.AddSeconds($wait)
+        if (Test-Alive $cur) { Write-Host ("Could not open the next tunnel yet; the current address still works. Retrying in $wait s.") -ForegroundColor Yellow }
+        else { Write-Host ("Tunnel closed. Reconnecting in $wait s (the address will change)...") -ForegroundColor Yellow }
+      }
+    } elseif ($now -ge $nextTry -and (-not (Test-Alive $cur) -or ($now - $upAt).TotalSeconds -ge $Rotate)) {
+      $n++
+      $log = Join-Path $logDir "$n"
+      $pend = Start-Process -FilePath $ssh -ArgumentList $sshArgs -NoNewWindow -PassThru -RedirectStandardOutput ($log + '.out') -RedirectStandardError ($log + '.err')
     }
+    Start-Sleep -Seconds 3
   }
-  Write-Host ('  [ssh] exited with code ' + $LASTEXITCODE) -ForegroundColor DarkGray
-  if (-not (Test-Ready)) { break }
-  Write-Host 'Tunnel closed. Reconnecting in 5 seconds (the address will change)...' -ForegroundColor Yellow
-  Start-Sleep -Seconds 5
+} finally {
+  foreach ($p in @($cur, $old, $pend)) { if (Test-Alive $p) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+  Remove-Item -Path $logDir -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -Path $state -Force -ErrorAction SilentlyContinue
 }
 Write-Host 'Remote Assist tunnel is OFF.' -ForegroundColor Green
