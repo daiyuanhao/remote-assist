@@ -66,7 +66,7 @@
 
 PowerShell 输出统一为 UTF-8，中文不乱码；脚本大小不限（大脚本会上传成文件再执行）。
 
-环境变量：`RA_KEY`（私钥，默认 `~/.ssh/id_rsa`）、`RA_HOME`（指纹、日志目录，默认 `~/.cache/remote-assist`）。
+环境变量：`RA_KEY`（私钥，默认 `~/.ssh/id_rsa`）、`RA_HOME`（指纹、日志目录，默认 `~/.cache/remote-assist`）、`RA_DIRECT`（默认 `1`，自动绕过本机 TUN/Fake-IP 代理直连；设 `0` 走系统默认路由）、`RA_MUX`（默认 `1`，启用 SSH `ControlMaster` 10 分钟长连接复用；设 `0` 关闭）、`RA_IFACE`（手动指定直连物理网卡，默认自动取 `default` 出口网卡）。
 
 ### 诊断包
 
@@ -96,7 +96,7 @@ PowerShell 输出统一为 UTF-8，中文不乱码；脚本大小不限（大脚
 - Mac 上需要 sudo 的操作无法远程完成（没有密码），要把命令交给对方在终端执行。
 - Windows 以另一个管理员账号提权时（标准用户输入管理员密码），登录名是那个管理员账号，开启脚本会给出提示。
 - Pinggy 免费隧道每条只能用 60 分钟，新隧道的地址不同。隧道脚本每 30 分钟提前打好下一条并把地址写到本机（Mac：`~/.remote-assist-tunnel`，Windows：`ProgramData\ssh\remote-assist-tunnel.txt`）；`ra` 每 5 分钟最多询问一次，发现新地址后先确认它出示的是已固定的主机密钥，再自动切换，最初的地址可以一直用。协助端连续 30 分钟以上没有执行命令、或对方网络中断过，旧隧道会先断掉，这时仍需要对方重新发送地址，再 `ra check` 一次。
-- 协助者本机如果开着 Clash 等 TUN 模式代理，局域网 IP 可能被代理接管，表现为端口能连上但 SSH 立刻断开；走隧道地址不受影响。
+- 协助者本机开着 Clash 等 TUN / Fake-IP 代理时，`ra` 默认通过 `scripts/ra-dial` 绑定物理默认网卡直连（并用物理网卡 DNS 解析真实 IP），**不影响本机正常代理、也不修改系统路由**；直连不通时自动回退到系统默认路由。同时默认启用 SSH `ControlMaster` 长连接复用，避免高频握手断连。
 
 ## 目录结构
 
@@ -107,6 +107,7 @@ docs/                 GitHub Pages 发布的内容
   mac/                enable.sh   disable.sh   tunnel.sh
 scripts/
   ra                  协助者一侧的命令行工具
+  ra-dial             绕过本机 TUN/Fake-IP 代理的直连拨号器（SSH ProxyCommand）
   diag/               只读诊断包
   selftest            自测
   publish             推送并等待线上生效

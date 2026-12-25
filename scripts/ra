@@ -30,7 +30,9 @@ set -uo pipefail
 RA_HOME="${RA_HOME:-$HOME/.cache/remote-assist}"
 RA_KEY="${RA_KEY:-$HOME/.ssh/id_rsa}"
 IDLE_MIN=120   # auto-off this long after the last command; the remote caps it at its hard limit
-DIAG="$(cd "$(dirname "$0")" && pwd)/diag"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+DIAG="$SCRIPT_DIR/diag"
+DIAL="$SCRIPT_DIR/ra-dial"
 KH="$RA_HOME/known_hosts"
 usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
@@ -41,7 +43,8 @@ port=22
 if [[ "$target" =~ ^(.+):([0-9]+)$ ]]; then target="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"; fi
 [[ "$target" == *@* ]] || { echo "target must be user@host[:port]"; exit 2; }
 user="${target%@*}"; host="${target#*@}"
-mkdir -p "$RA_HOME/os" "$RA_HOME/logs" "$RA_HOME/moved" "$RA_HOME/beat" && touch "$KH" && chmod 700 "$RA_HOME"
+CTL_DIR="/tmp/ra-ctl-$(id -u)"
+mkdir -p "$RA_HOME/os" "$RA_HOME/logs" "$RA_HOME/moved" "$RA_HOME/beat" "$CTL_DIR" && touch "$KH" && chmod 700 "$RA_HOME" "$CTL_DIR"
 # A check with a fingerprint introduces an address afresh; anything else follows earlier moves.
 if [ "$cmd" = check ] && [ -n "${1:-}" ]; then
   rm -f "$RA_HOME/moved/${host}_${port}"
@@ -52,15 +55,70 @@ else
     host="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"
   done
 fi
-target="$user@$host"
-khost="$host"; [ "$port" = 22 ] || khost="[$host]:$port"
-id="${host}_${port}"
-
-OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -o UserKnownHostsFile="$KH"
-      -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ServerAliveInterval=15)
-[ -f "$RA_KEY" ] && OPTS+=(-i "$RA_KEY" -o IdentitiesOnly=yes)
-SSH=(ssh -p "$port" "${OPTS[@]}")
-SCP=(scp -P "$port" -r "${OPTS[@]}")
+is_loopback() { case "$1" in 127.*|localhost|::1) return 0;; *) return 1;; esac; }
+ctl_path() {
+  local h; h=$(printf '%s|%s' "$RA_HOME" "$1" | shasum -a 256 | cut -c1-16)
+  printf '%s/c-%s.sock' "$CTL_DIR" "$h"
+}
+close_ctl() {
+  [ -n "${CTL:-}" ] && [ -S "$CTL" ] && ssh -o ControlPath="$CTL" -O exit "$target" >/dev/null 2>&1 || true
+  [ -n "${CTL:-}" ] && rm -f "$CTL" 2>/dev/null || true
+}
+setup_ssh() {
+  target="$user@$host"
+  khost="$host"; [ "$port" = 22 ] || khost="[$host]:$port"
+  id="${host}_${port}"
+  CTL=$(ctl_path "$target:$port")
+  OPTS=(-o BatchMode=yes -o ConnectTimeout=15 -o LogLevel=ERROR -o UserKnownHostsFile="$KH"
+        -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519
+        -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes)
+  if [ "${RA_MUX:-1}" != 0 ]; then
+    OPTS+=(-o ControlMaster=auto -o ControlPath="$CTL" -o ControlPersist=10m)
+  fi
+  if [ "${RA_DIRECT:-1}" != 0 ] && [ -x "$DIAL" ] && ! is_loopback "$host"; then
+    OPTS+=(-o "ProxyCommand=$DIAL %h %p")
+  fi
+  [ -f "$RA_KEY" ] && OPTS+=(-i "$RA_KEY" -o IdentitiesOnly=yes)
+  SSH=(ssh -p "$port" "${OPTS[@]}")
+  SCP=(scp -P "$port" -r "${OPTS[@]}")
+}
+clean_stale_ctl() {
+  if [ "${RA_MUX:-1}" != 0 ] && [ -S "$CTL" ]; then
+    ssh -o ControlPath="$CTL" -O check "$target" >/dev/null 2>&1 || rm -f "$CTL" 2>/dev/null || true
+  fi
+}
+scan_key() {
+  local line="" attempt lport pid tmp
+  for attempt in 1 2 3; do
+    if [ "${RA_DIRECT:-1}" != 0 ] && [ -x "$DIAL" ] && ! is_loopback "$host"; then
+      tmp=$(mktemp -t ra-relay)
+      "$DIAL" --relay "$host" "$port" > "$tmp" 2>/dev/null &
+      pid=$!
+      lport=""
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        lport=$(head -1 "$tmp" 2>/dev/null)
+        [ -n "$lport" ] && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      rm -f "$tmp"
+      if [ -n "$lport" ]; then
+        line=$(ssh-keyscan -T 10 -p "$lport" -t ed25519 127.0.0.1 2>/dev/null | grep -v '^#' | head -1)
+        if [ -n "$line" ]; then
+          line="$khost ${line#* }"
+        fi
+      fi
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    else
+      line=$(ssh-keyscan -T 10 -p "$port" -t ed25519 "$host" 2>/dev/null | grep -v '^#' | head -1)
+    fi
+    [ -n "$line" ] && { printf '%s\n' "$line"; return 0; }
+    [ "$attempt" -lt 3 ] && sleep 2
+  done
+  return 1
+}
+setup_ssh
 quiet() { grep -v 'post-quantum\|store now, decrypt later\|may need to be upgraded\|openssh.com/pq'; }
 pinned() { ssh-keygen -F "$khost" -f "$KH" >/dev/null 2>&1; }
 need_pin() { pinned || { echo "host key not pinned yet: run  ra check $target$( [ "$port" = 22 ] || echo ":$port") <fingerprint>  first"; exit 1; }; }
@@ -80,16 +138,23 @@ follow_tunnel() {
   [ -n "$key" ] || return 0
   ssh-keygen -R "$nkh" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old"
   printf '%s %s\n' "$nkh" "$key" >> "$KH"
-  if ! ssh -p "$nport" "${OPTS[@]}" "$user@$nhost" exit >/dev/null 2>&1; then
+  local test_opts=(-o BatchMode=yes -o ConnectTimeout=15 -o LogLevel=ERROR -o UserKnownHostsFile="$KH"
+                   -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o ControlMaster=no)
+  if [ "${RA_DIRECT:-1}" != 0 ] && [ -x "$DIAL" ] && ! is_loopback "$nhost"; then
+    test_opts+=(-o "ProxyCommand=$DIAL %h %p")
+  fi
+  [ -f "$RA_KEY" ] && test_opts+=(-i "$RA_KEY" -o IdentitiesOnly=yes)
+  if ! ssh -p "$nport" "${test_opts[@]}" "$user@$nhost" exit >/dev/null 2>&1; then
     ssh-keygen -R "$nkh" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old"
     echo "ra: the remote published a new tunnel address ($new) but it did not answer with the pinned key; staying on $host:$port" >&2
     return 0
   fi
+  close_ctl
   echo "$new" > "$RA_HOME/moved/$id"
   cp "$RA_HOME/os/$id" "$RA_HOME/os/${nhost}_${nport}" 2>/dev/null
   echo "ra: tunnel address renewed, now using $new" >&2
-  host="$nhost"; port="$nport"; target="$user@$host"; khost="$nkh"; id="${host}_${port}"
-  SSH=(ssh -p "$port" "${OPTS[@]}"); SCP=(scp -P "$port" -r "${OPTS[@]}")
+  host="$nhost"; port="$nport"
+  setup_ssh
   touch "$RA_HOME/beat/$id"
 }
 
@@ -154,6 +219,7 @@ heartbeat() {
 run_script() {
   local body="$1" kind="$2" log out rc
   need_pin
+  clean_stale_ctl
   log=$(logfile)
   { echo ""; echo "=== $(date '+%F %T') $kind $target:$port"; echo "$body"; echo "--- output"; } >> "$log"
   if [ "$kind" = ps ]; then
@@ -189,16 +255,24 @@ case "$cmd" in
   check)
     fp="${1:-}"
     if [ -n "$fp" ]; then
-      line=$(ssh-keyscan -T 8 -p "$port" -t ed25519 "$host" 2>/dev/null | grep -v '^#' | head -1)
+      close_ctl
+      line=$(scan_key) || { echo "unreachable: could not fetch host key from $host:$port (check network/tunnel)."; exit 1; }
       got=$(printf '%s\n' "$line" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')
-      [ -n "$line" ] && [ "$got" = "$fp" ] || { echo "fingerprint mismatch: expected $fp, got ${got:-nothing}. Do not connect."; exit 1; }
+      [ -n "$got" ] && [ "$got" = "$fp" ] || { echo "fingerprint mismatch: expected $fp, got ${got:-nothing}. Do not connect."; exit 1; }
       ssh-keygen -R "$khost" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old"
       printf '%s\n' "$line" >> "$KH"
       echo "fingerprint ok (pinned)"
     else
       pinned || { echo "pass the fingerprint from the enable output: ra check $target$( [ "$port" = 22 ] || echo ":$port") SHA256:..."; exit 1; }
     fi
-    out=$("${SSH[@]}" "$target" 'uname -s 2>/dev/null || ver' 2>&1 | quiet)
+    out=""; rc=1
+    for attempt in 1 2 3; do
+      clean_stale_ctl
+      out=$("${SSH[@]}" "$target" 'uname -s 2>/dev/null || ver' 2>&1 | quiet)
+      rc=$?
+      case "$out" in *Darwin*|*Windows*|*10.0.*) break;; esac
+      [ "$rc" = 255 ] && [ "$attempt" -lt 3 ] && sleep 2 || break
+    done
     case "$out" in
       *Darwin*) echo macOS > "$RA_HOME/os/$id"; echo "ok: macOS";;
       *Windows*|*10.0.*) echo Windows > "$RA_HOME/os/$id"; echo "ok: Windows";;
@@ -220,15 +294,15 @@ case "$cmd" in
     fi
     run_script "$(cat "$d/$topic.$ext")" "$k";;
   push)
-    need_pin; [ $# -ge 1 ] || usage
+    need_pin; [ $# -ge 1 ] || usage; clean_stale_ctl
     "${SCP[@]}" "$1" "$target:${2:-.}" 2>&1 | quiet; rc=${PIPESTATUS[0]}
     echo "=== $(date '+%F %T') push $1 -> ${2:-~} (exit $rc)" >> "$(logfile)"; exit "$rc";;
   pull)
-    need_pin; [ $# -ge 1 ] || usage
+    need_pin; [ $# -ge 1 ] || usage; clean_stale_ctl
     "${SCP[@]}" "$target:$1" "${2:-.}" 2>&1 | quiet; rc=${PIPESTATUS[0]}
     echo "=== $(date '+%F %T') pull $1 -> ${2:-.} (exit $rc)" >> "$(logfile)"; exit "$rc";;
   shell)
-    need_pin; exec ssh -t -p "$port" "${OPTS[@]/BatchMode=yes/BatchMode=no}" "$target";;
+    need_pin; clean_stale_ctl; exec ssh -t -p "$port" "${OPTS[@]/BatchMode=yes/BatchMode=no}" "$target";;
   status)
     need_pin
     if [ "$(os_of)" = Windows ]; then
@@ -283,8 +357,9 @@ else { "no auto-off task; running disable.ps1 directly"; irm https://daiyuanhao.
       run_script 'date +%s > ~/.remote-assist-off && echo "turning off within a minute (auto-off job picks it up)"
 [ -f /Library/LaunchDaemons/com.remote-assist.autooff.plist ] || echo "WARNING: no auto-off job here; ask the owner to run the disable command"' sh
     fi
+    close_ctl
     echo "Confirm later: ra check should fail (connection refused / timeout).";;
   log) f=$(logfile); echo "$f"; ls -1 "$RA_HOME/logs/$id" 2>/dev/null | sed 's/^/  /';;
-  forget) ssh-keygen -R "$khost" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old" "$RA_HOME/os/$id" "$RA_HOME/moved/$id" "$RA_HOME/beat/$id"; echo "forgot $khost";;
+  forget) close_ctl; ssh-keygen -R "$khost" -f "$KH" >/dev/null 2>&1; rm -f "$KH.old" "$RA_HOME/os/$id" "$RA_HOME/moved/$id" "$RA_HOME/beat/$id"; echo "forgot $khost";;
   *) usage;;
 esac

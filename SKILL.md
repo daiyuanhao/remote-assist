@@ -24,7 +24,8 @@ description: 远程协助排障：让对方的 Windows 或 Mac 一键开启只�
    - 超时：多半不在同一网络或防火墙拦截。不同网段但可路由时直接用 IP。
    - 跨网络（对方在家、热点等）：让对方改用页面上「不在同一个网络时」的命令。它在开启 SSH 后再打一条 Pinggy 隧道（`win/tunnel.ps1` / `mac/tunnel.sh`），回传的 host 形如 `xxx.run.pinggy-free.link:34695`，直接 `ra check <user>@<host:port> <fingerprint>`，`ra` 的所有子命令都支持 `:port`。
    - 隧道安全：脚本在 SSH 未开启、未关闭密码登录或没有自动关闭任务时拒绝打隧道；端到端仍是 SSH，**必须校验 fingerprint**（Pinggy 只转发加密流量）。免费隧道每条只能用 60 分钟，脚本每 30 分钟提前打好下一条，`ra` 会经由还没断的旧隧道读到新地址并自动切过去（新地址必须出示已固定的指纹，否则不切），所以**一直用对方最初给的地址即可**，切换时会在 stderr 提示 `tunnel address renewed`。只有连续 30 分钟以上没执行任何 `ra` 命令、或对方网络中断过，才需要对方把窗口里最新的三行重发，再 `ra check` 新地址；长时间等待期间每 20 分钟左右跑一次 `ra status` 可避免掉线。关闭脚本和自动关闭会一并结束隧道。
-   - 本机若开着 Clash 等 TUN 代理，内网 IP 可能被代理接走（`route -n get <ip>` 走 utun），表现为端口能连但 SSH 立刻断开；连 Pinggy 地址不受影响。
+   - 本机开着 Clash 等 TUN/Fake-IP 代理时，`ra` 默认通过 `scripts/ra-dial` 绑定默认物理网卡直连（并用物理网卡 DNS 解析真实 IP），**不影响本机正常代理，也不改系统路由**；直连不通时自动回退到系统默认路由。需要强制走系统代理/默认路由时设 `RA_DIRECT=0`，需要禁用连接复用时设 `RA_MUX=0`。
+   - `ra` 默认启用 SSH `ControlMaster` 长连接复用（`ControlPersist=10m`），首次连上后后续命令复用同一通道，减少高频握手断连；`ra check` 内置最多 3 次重试，并区分“网络不可达”与“指纹不匹配”。
    - 同一 IP 换了一台电脑、或对方重装过系统，指纹会变：拿到新指纹重新 `ra check` 即可覆盖；`ra forget` 清掉旧的。
 4. 排查：
    - 先跑诊断包：`ra diag <t>` 列出主题，`ra diag <t> overview`（系统概况）、`network`、`disk`、`printer`、`slow`，Windows 另有 `update`。全部只读。脚本在 `scripts/diag/{win,mac}/`，第一行注释就是主题说明；同类问题第二次出现时，把用到的命令沉淀成新主题。

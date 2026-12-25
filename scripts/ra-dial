@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Zero-config TUN/proxy bypass dialer for remote-assist (macOS/Linux).
+
+Used as OpenSSH ProxyCommand:
+    ra-dial <host> <port>
+
+Or as a one-shot local TCP relay for ssh-keyscan:
+    ra-dial --relay <host> <port>
+    (prints the ephemeral 127.0.0.1 port on stdout, relays one connection, exits)
+
+Why: When a local TUN proxy (e.g. Clash/Mihomo Fake-IP) hijacks routes and DNS
+(198.18.0.0/15), SSH connections to LAN IPs or Pinggy high ports often drop
+mid-handshake or add 1s+ latency. This helper resolves real IPv4 addresses via
+the physical interface's DNS and binds the outbound TCP socket to the physical
+default interface (macOS IP_BOUND_IF) without modifying system routes or proxy
+settings. If direct dialing fails, it transparently falls back to the system
+default route (proxy/TUN).
+"""
+
+import ipaddress
+import os
+import random
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import threading
+
+IP_BOUND_IF = 25  # macOS <netinet/in.h>
+CONNECT_TIMEOUT = float(os.environ.get("RA_DIAL_TIMEOUT", "10"))
+
+
+def is_loopback(host: str) -> bool:
+    if host in ("localhost", "localhost.localdomain"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def get_physical_if() -> str | None:
+    """Return the default physical interface name on macOS (e.g. en7, en0)."""
+    if sys.platform != "darwin":
+        return None
+    override = os.environ.get("RA_IFACE", "").strip()
+    if override:
+        return override
+    try:
+        out = subprocess.check_output(
+            ["route", "-n", "get", "default"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        m = re.search(r"interface:\s*(\S+)", out)
+        if m:
+            iface = m.group(1)
+            if not iface.startswith(("utun", "tun", "tap", "lo", "gif", "stf")):
+                return iface
+    except Exception:
+        pass
+    return None
+
+
+def get_physical_dns(iface: str) -> list[str]:
+    """Read DNS servers associated with the physical interface from scutil --dns."""
+    servers: list[str] = []
+    try:
+        out = subprocess.check_output(
+            ["scutil", "--dns"], stderr=subprocess.DEVNULL, text=True, timeout=2
+        )
+        blocks = out.split("resolver #")
+        for blk in blocks[1:]:
+            if f"({iface})" in blk:
+                for m in re.finditer(r"nameserver\[\d+\]\s*:\s*([0-9.]+)", blk):
+                    ip = m.group(1)
+                    if not ip.startswith(("127.", "198.18.", "198.19.")) and ip not in servers:
+                        servers.append(ip)
+    except Exception:
+        pass
+    for fallback in ("223.5.5.5", "119.29.29.29", "1.1.1.1"):
+        if fallback not in servers:
+            servers.append(fallback)
+    return servers
+
+
+def _encode_qname(name: str) -> bytes:
+    out = b""
+    for label in name.strip(".").split("."):
+        b = label.encode("ascii")
+        out += bytes([len(b)]) + b
+    return out + b"\x00"
+
+
+def _skip_name(buf: bytes, off: int) -> int:
+    while off < len(buf):
+        ln = buf[off]
+        if ln == 0:
+            return off + 1
+        if (ln & 0xC0) == 0xC0:
+            return off + 2
+        off += 1 + ln
+    return off
+
+
+def dns_query_a_bound(host: str, dns_ip: str, ifidx: int, timeout: float = 2.0) -> list[str]:
+    """Minimal RFC1035 A-record query over UDP bound to physical interface."""
+    txid = random.randint(0, 65535)
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    question = _encode_qname(host) + struct.pack("!HH", 1, 1)  # QTYPE=A, QCLASS=IN
+    pkt = header + question
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, struct.pack("I", ifidx))
+        s.settimeout(timeout)
+        s.sendto(pkt, (dns_ip, 53))
+        resp, _ = s.recvfrom(2048)
+    finally:
+        s.close()
+
+    if len(resp) < 12:
+        return []
+    r_txid, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", resp[:12])
+    if r_txid != txid or (flags & 0x0F) != 0:
+        return []
+    off = 12
+    for _ in range(qdcount):
+        off = _skip_name(resp, off) + 4
+    ips: list[str] = []
+    for _ in range(ancount):
+        off = _skip_name(resp, off)
+        if off + 10 > len(resp):
+            break
+        rtype, rclass, _, rdlen = struct.unpack("!HHIH", resp[off : off + 10])
+        off += 10
+        if rtype == 1 and rclass == 1 and rdlen == 4 and off + 4 <= len(resp):
+            ip = socket.inet_ntoa(resp[off : off + 4])
+            if not ip.startswith(("198.18.", "198.19.")):
+                ips.append(ip)
+        off += rdlen
+    return ips
+
+
+def resolve_direct(host: str, iface: str, ifidx: int) -> list[str]:
+    if is_ip(host):
+        return [host]
+    for dns_ip in get_physical_dns(iface):
+        try:
+            ips = dns_query_a_bound(host, dns_ip, ifidx, timeout=2.0)
+            if ips:
+                return ips
+        except Exception:
+            continue
+    return []
+
+
+def dial_bound(host: str, port: int, iface: str) -> socket.socket | None:
+    try:
+        ifidx = socket.if_nametoindex(iface)
+    except OSError:
+        return None
+    ips = resolve_direct(host, iface, ifidx)
+    for ip in ips:
+        try:
+            af = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            s = socket.socket(af, socket.SOCK_STREAM)
+            if af == socket.AF_INET:
+                s.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, struct.pack("I", ifidx))
+            s.settimeout(CONNECT_TIMEOUT)
+            s.connect((ip, port))
+            s.settimeout(None)
+            return s
+        except OSError:
+            try:
+                s.close()
+            except Exception:
+                pass
+    return None
+
+
+def dial(host: str, port: int) -> socket.socket:
+    direct = os.environ.get("RA_DIRECT", "1") != "0"
+    if direct and not is_loopback(host):
+        iface = get_physical_if()
+        if iface:
+            sock = dial_bound(host, port, iface)
+            if sock is not None:
+                return sock
+    # Fallback to system default route (or direct loopback)
+    sock = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
+    sock.settimeout(None)
+    return sock
+
+
+def pump_stdio(sock: socket.socket) -> None:
+    sock.setblocking(False)
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    os.set_blocking(stdin_fd, False)
+    sock_fd = sock.fileno()
+
+    to_sock = bytearray()
+    to_stdout = bytearray()
+    stdin_eof = False
+    sock_eof = False
+
+    while True:
+        rlist: list[int] = []
+        wlist: list[int] = []
+        if not stdin_eof and len(to_sock) < 65536:
+            rlist.append(stdin_fd)
+        if not sock_eof and len(to_stdout) < 65536:
+            rlist.append(sock_fd)
+        if to_sock:
+            wlist.append(sock_fd)
+        if to_stdout:
+            wlist.append(stdout_fd)
+
+        if not rlist and not wlist:
+            break
+        if sock_eof and not to_stdout:
+            break
+
+        r, w, _ = select.select(rlist, wlist, [], 30.0)
+
+        if stdin_fd in r:
+            try:
+                data = os.read(stdin_fd, 16384)
+                if not data:
+                    stdin_eof = True
+                    if not to_sock:
+                        try:
+                            sock.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+                else:
+                    to_sock.extend(data)
+            except BlockingIOError:
+                pass
+            except OSError:
+                stdin_eof = True
+
+        if sock_fd in r:
+            try:
+                data = sock.recv(16384)
+                if not data:
+                    sock_eof = True
+                else:
+                    to_stdout.extend(data)
+            except BlockingIOError:
+                pass
+            except OSError:
+                sock_eof = True
+
+        if sock_fd in w and to_sock:
+            try:
+                n = sock.send(to_sock)
+                del to_sock[:n]
+                if stdin_eof and not to_sock:
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+            except BlockingIOError:
+                pass
+            except OSError:
+                break
+
+        if stdout_fd in w and to_stdout:
+            try:
+                n = os.write(stdout_fd, to_stdout)
+                del to_stdout[:n]
+            except BlockingIOError:
+                pass
+            except OSError:
+                break
+
+
+def _bridge_pair(client: socket.socket, host: str, port: int) -> None:
+    try:
+        upstream = dial(host, port)
+    except Exception:
+        client.close()
+        return
+
+    client.setblocking(False)
+    upstream.setblocking(False)
+    pairs = {client: upstream, upstream: client}
+    bufs = {client: bytearray(), upstream: bytearray()}
+    eof = {client: False, upstream: False}
+
+    try:
+        while True:
+            rlist = [s for s in (client, upstream) if not eof[s] and len(bufs[pairs[s]]) < 65536]
+            wlist = [s for s in (client, upstream) if bufs[s]]
+            if not rlist and not wlist:
+                break
+            if eof[client] and eof[upstream] and not wlist:
+                break
+            r, w, _ = select.select(rlist, wlist, [], 15.0)
+            if not r and not w:
+                break
+            for s in r:
+                try:
+                    d = s.recv(16384)
+                    if not d:
+                        eof[s] = True
+                        if not bufs[pairs[s]]:
+                            try:
+                                pairs[s].shutdown(socket.SHUT_WR)
+                            except OSError:
+                                pass
+                    else:
+                        bufs[pairs[s]].extend(d)
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    eof[s] = True
+            for s in w:
+                try:
+                    n = s.send(bufs[s])
+                    del bufs[s][:n]
+                    if eof[pairs[s]] and not bufs[s]:
+                        try:
+                            s.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    eof[s] = True
+                    bufs[s].clear()
+    finally:
+        client.close()
+        upstream.close()
+
+
+def relay_server(host: str, port: int) -> None:
+    """Bind 127.0.0.1:0, print port, relay connections for ssh-keyscan until killed/idle."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    local_port = srv.getsockname()[1]
+    sys.stdout.write(f"{local_port}\n")
+    sys.stdout.flush()
+    srv.settimeout(12.0)
+    threads: list[threading.Thread] = []
+    try:
+        while True:
+            try:
+                client, _ = srv.accept()
+            except socket.timeout:
+                break
+            t = threading.Thread(target=_bridge_pair, args=(client, host, port), daemon=True)
+            t.start()
+            threads.append(t)
+    finally:
+        srv.close()
+    for t in threads:
+        t.join(timeout=5.0)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if len(args) == 3 and args[0] == "--relay":
+        relay_server(args[1], int(args[2]))
+        return
+    if len(args) != 2:
+        sys.stderr.write("usage: ra-dial [--relay] <host> <port>\n")
+        sys.exit(2)
+    host, port = args[0], int(args[1])
+    try:
+        sock = dial(host, port)
+    except Exception as e:
+        sys.stderr.write(f"ra-dial: {host}:{port}: {e}\n")
+        sys.exit(1)
+    try:
+        pump_stdio(sock)
+    finally:
+        sock.close()
+
+
+if __name__ == "__main__":
+    main()
