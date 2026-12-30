@@ -1,0 +1,106 @@
+#!/bin/bash
+# Personalize a fork of remote-assist with your own GitHub username/repo and SSH public key.
+# Usage: scripts/setup <github-user>[/<repo>] [path/to/public-key.pub]
+# Example: scripts/setup alice ~/.ssh/id_ed25519.pub
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+usage() {
+  echo "Usage: $0 <github-user>[/<repo>] [path/to/public-key.pub]" >&2
+  echo "Example: $0 alice ~/.ssh/id_ed25519.pub" >&2
+  exit 2
+}
+
+spec="${1:-}"
+[ -n "$spec" ] || usage
+if [[ "$spec" == */* ]]; then
+  owner="${spec%%/*}"
+  repo="${spec#*/}"
+else
+  owner="$spec"
+  repo="remote-assist"
+fi
+[[ "$owner" =~ ^[A-Za-z0-9-]+$ && "$repo" =~ ^[A-Za-z0-9._-]+$ ]] || {
+  echo "invalid GitHub user/repo: $spec" >&2; exit 2
+}
+
+keyfile="${2:-}"
+if [ -z "$keyfile" ]; then
+  for cand in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub"; do
+    [ -f "$cand" ] && { keyfile="$cand"; break; }
+  done
+fi
+[ -n "$keyfile" ] && [ -f "$keyfile" ] || {
+  echo "public key not found; pass path/to/key.pub or run ssh-keygen first." >&2; exit 1
+}
+
+read -r ktype kdata _ < "$keyfile"
+case "$ktype" in
+  ssh-rsa|ssh-ed25519|ecdsa-sha2-*) ;;
+  *) echo "file does not look like an SSH public key: $keyfile" >&2; exit 1;;
+esac
+[ -n "$kdata" ] || { echo "invalid public key file: $keyfile" >&2; exit 1; }
+pubkey="$ktype $kdata remote-assist"
+privkey="${keyfile%.pub}"
+
+python3 - "$ROOT" "$owner" "$repo" "$pubkey" <<'PYEOF'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+owner, repo, pubkey = sys.argv[2], sys.argv[3], sys.argv[4]
+new_site = f"https://{owner}.github.io/{repo}"
+new_repo = f"{owner}/{repo}"
+
+# Detect current owner/repo from scripts/publish
+pub_txt = (root / "scripts/publish").read_text(encoding="utf-8")
+m = re.search(r"^REPO=([A-Za-z0-9-]+/[A-Za-z0-9._-]+)$", pub_txt, re.M)
+if not m:
+    sys.exit("could not detect current REPO in scripts/publish")
+old_repo = m.group(1)
+old_owner, old_name = old_repo.split("/", 1)
+old_site = f"https://{old_owner}.github.io/{old_name}"
+
+url_files = [
+    "README.md",
+    "SKILL.md",
+    "scripts/publish",
+    "scripts/ra",
+    "docs/index.html",
+    "docs/mac/enable.sh",
+    "docs/mac/tunnel.sh",
+    "docs/win/enable.ps1",
+    "docs/win/tunnel.ps1",
+]
+for rel in url_files:
+    p = root / rel
+    if not p.exists():
+        continue
+    s = p.read_text(encoding="utf-8")
+    s = s.replace(old_site, new_site).replace(old_repo, new_repo)
+    p.write_text(s, encoding="utf-8")
+
+# Replace public key in enable scripts
+for rel, pat in [
+    ("docs/mac/enable.sh", r"^PUBKEY='[^']*'$"),
+    ("docs/win/enable.ps1", r"^\$PubKey = '[^']*'$"),
+]:
+    p = root / rel
+    s = p.read_text(encoding="utf-8")
+    repl = f"PUBKEY='{pubkey}'" if rel.endswith(".sh") else f"$PubKey = '{pubkey}'"
+    s2, n = re.subn(pat, lambda _: repl, s, count=1, flags=re.M)
+    if n != 1:
+        sys.exit(f"could not update public key in {rel}")
+    p.write_text(s2, encoding="utf-8")
+PYEOF
+
+echo "Configured remote-assist for $owner/$repo"
+echo "  Guide URL : https://$owner.github.io/$repo/"
+echo "  Public key: $keyfile (comment normalized to 'remote-assist')"
+if [ "$privkey" != "$HOME/.ssh/id_rsa" ]; then
+  echo "  Note      : set RA_KEY=$privkey in your shell profile (default is ~/.ssh/id_rsa)"
+fi
+echo ""
+echo "Next steps:"
+echo "  1. scripts/selftest"
+echo "  2. git diff && git commit -am 'Personalize remote-assist for $owner'"
+echo "  3. scripts/publish   (or push and enable GitHub Pages from main /docs)"

@@ -52,13 +52,13 @@
 | 命令 | 作用 |
 | --- | --- |
 | `ra check <t> [SHA256:fp]` | 校验指纹并锁定，测试密钥登录，显示系统和自动关闭时间。之后的命令都要求先 check |
-| `ra run <t> [命令]` | 执行命令或标准输入里的脚本；Windows 用 PowerShell，Mac 用 bash |
-| `ra ps` / `ra sh <t> [命令]` | 强制用 PowerShell / bash |
+| `ra run <t> [选项] [命令]` | 执行命令或标准输入里的脚本；Windows 用 PowerShell，Mac 用 bash |
+| `ra ps` / `ra sh <t> [选项] [命令]` | 强制用 PowerShell / bash |
 | `ra diag <t> [主题]` | 只读诊断包；不带主题列出全部 |
 | `ra push <t> <本地> [远端]` | 上传文件或文件夹（默认放到对方主目录） |
-| `ra pull <t> <远端> [本地]` | 下载文件或文件夹（Windows 路径用正斜杠，如 `C:/Windows/INF/setupapi.dev.log`） |
+| `ra pull <t> [选项] <远端> [本地]` | 下载文件或文件夹（Windows 路径用正斜杠，如 `C:/Windows/INF/setupapi.dev.log`） |
 | `ra shell <t>` | 交互式会话 |
-| `ra status <t>` | SSH、隧道和自动关闭状态 |
+| `ra status <t>` | 系统版本、芯片架构、权限、代理、SSH、隧道和自动关闭状态 |
 | `ra extend <t> [小时]` | 没有操作也保持开启到从现在起 N 小时（1–12，默认 4），不超过 12 小时上限 |
 | `ra off <t>` | 远程关闭，连接随之断开 |
 | `ra log <t>` | 会话日志位置；每次 run / diag / push / pull 都有记录 |
@@ -66,7 +66,17 @@
 
 PowerShell 输出统一为 UTF-8，中文不乱码；脚本大小不限（大脚本会上传成文件再执行）。
 
-环境变量：`RA_KEY`（私钥，默认 `~/.ssh/id_rsa`）、`RA_HOME`（指纹、日志目录，默认 `~/.cache/remote-assist`）、`RA_DIRECT`（默认 `1`，自动绕过本机 TUN/Fake-IP 代理直连；设 `0` 走系统默认路由）、`RA_MUX`（默认 `1`，启用 SSH `ControlMaster` 10 分钟长连接复用；设 `0` 关闭）、`RA_IFACE`（手动指定直连物理网卡，默认自动取 `default` 出口网卡）。
+常用安全选项（可写在 `<t>` 之前或之后）：
+
+| 选项 | 作用 |
+| --- | --- |
+| `--ack-risk` | 放行命中高危风险检查的命令（未加时拦截并返回退出码 `5`） |
+| `--allow-sensitive` | 放行 `ra pull` 对敏感路径/文件的拉取（未加时拦截并返回退出码 `5`） |
+| `--timeout <秒>` | 单条命令超时时间（默认 `120`，`0` 不限，超时返回 `124`） |
+| `--max-output-kb <KB>` | 终端 stdout 截断上限（默认 `1024`，`0` 不限；完整脱敏输出仍保留在日志） |
+| `--raw` | 关闭本次输出自动脱敏 |
+
+环境变量：`RA_KEY`（私钥，默认 `~/.ssh/id_rsa`）、`RA_HOME`（指纹、日志目录，默认 `~/.cache/remote-assist`）、`RA_DIRECT`（默认 `1`，自动绕过本机 TUN/Fake-IP 代理直连；设 `0` 走系统默认路由）、`RA_MUX`（默认 `1`，启用 SSH `ControlMaster` 10 分钟长连接复用；设 `0` 关闭）、`RA_IFACE`（手动指定直连物理网卡，默认自动取 `default` 出口网卡）、`RA_TIMEOUT`（默认超时秒数）、`RA_MAX_OUTPUT_KB`（默认截断 KB）、`RA_REDACT`（默认 `1`，自动脱敏；设 `0` 关闭）。
 
 ### 诊断包
 
@@ -89,6 +99,7 @@ PowerShell 输出统一为 UTF-8，中文不乱码；脚本大小不限（大脚
 - **Mac 上协助者推不过上限**：协助者没有 sudo，只能在自己家目录写「用到何时」（`~/.remote-assist-until`），由 root 的检查任务封顶到 12 小时上限；`ra off` 写 `~/.remote-assist-off` 提前关闭。
 - **恢复原状**：关闭时删除公钥和配置；对方原本就在用 SSH / 远程登录的，服务保持开启；原本没在用的，停止服务并恢复原来的启动方式。
 - **隧道有前提**：SSH 没开启、密码登录没关闭或没有自动关闭任务时，隧道脚本拒绝运行；关闭和自动关闭会一并结束隧道。隧道使用一次性密钥连接 Pinggy，不会用到对方自己的密钥。地址续期不放宽校验：新地址只有在出示同一把已固定的主机密钥时才会被采用。
+- **协助端风险拦截与自动脱敏**：`ra run`/`ps`/`sh` 对递归删除、改服务/计划任务、改注册表/系统设置、关机重启、下载并执行、读凭据等高危模式做硬拦截（退出码 `5`，需人工确认后加 `--ack-risk`）；`ra pull` 默认拦截 `.ssh`、`.env`、私钥/证书、浏览器 Cookies/密码库等敏感文件（需 `--allow-sensitive`）；命令输出与本地会话日志默认自动脱敏常见 Token、JWT、密码键值和私钥块，并限制超时与输出体积，避免凭据泄露或刷爆 AI 上下文。
 
 ## 限制与注意
 
@@ -108,11 +119,35 @@ docs/                 GitHub Pages 发布的内容
 scripts/
   ra                  协助者一侧的命令行工具
   ra-dial             绕过本机 TUN/Fake-IP 代理的直连拨号器（SSH ProxyCommand）
+  ra-guard            风险拦截、敏感文件保护、输出脱敏与超时截断模块
+  setup               Fork 后一键替换 GitHub 地址与个人公钥
   diag/               只读诊断包
   selftest            自测
   publish             推送并等待线上生效
-SKILL.md              给 AI 助手（Claude Code / Codex / Cursor）的使用说明
+SKILL.md              给 AI 助手（Claude Code / Codex / Cursor / Antigravity）的使用说明
 ```
+
+## 自己部署一份（Fork 自建）
+
+这是一个零服务器的通用工具，任何人都可以 Fork 后 1 分钟拥有自己的远程协助页，不依赖原作者：
+
+1. 在 GitHub 上 Fork 本仓库并克隆到本地（如果给 AI 助手当 Skill 使用，建议直接克隆到 `~/.agents/skills/remote-assist`）。
+2. 运行初始化脚本，替换成自己的 GitHub 用户名和 SSH 公钥（自动把公钥注释规范为 `remote-assist`，不会泄露个人邮箱）：
+
+   ```bash
+   scripts/setup <你的GitHub用户名> ~/.ssh/id_ed25519.pub
+   ```
+
+   如果使用的私钥不是默认的 `~/.ssh/id_rsa`，在 `~/.zshrc` 里设置 `export RA_KEY=~/.ssh/id_ed25519`。
+3. 验证并发布：
+
+   ```bash
+   scripts/selftest
+   git commit -am "Personalize remote-assist"
+   scripts/publish   # 或直接 git push 后在仓库 Settings -> Pages 选择 main /docs
+   ```
+
+发布完成后，把 `https://<你的GitHub用户名>.github.io/remote-assist/` 发给被协助者即可使用。
 
 ## 开发
 

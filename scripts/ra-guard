@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Safety & stability helper for remote-assist (zero external dependencies).
+
+Subcommands:
+  ra-guard check-cmd           Read command/script from stdin; exit 0 if safe,
+                               exit 5 with matched risk summary on stderr.
+  ra-guard check-pull <path>   Check remote path for sensitive files; exit 0 if
+                               safe, exit 5 with reason on stderr.
+  ra-guard run [--timeout SEC] [--max-kb KB] [--no-redact] [--log FILE] -- <cmd...>
+                               Execute command with timeout, stream output with
+                               secret redaction and byte-cap truncation, tee to
+                               log file (also redacted), and return child exit
+                               code (124 on timeout).
+"""
+
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+
+# High-risk command patterns (for AI / operator confirmation gate --ack-risk)
+RISK_RULES: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "destructive delete",
+        re.compile(
+            r"(?i)(?:^|[;&|(\s])(?:rm\s+[^\n]*-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r)|"
+            r"rm\s+-rf\b|rmdir\s+/s\b|rd\s+/s\b|del\s+[^\n]*/s\b|"
+            r"remove-item\b[^\n]*-recurse\b|format-volume\b|diskutil\s+erase)",
+        ),
+    ),
+    (
+        "service / scheduled task modification",
+        re.compile(
+            r"(?i)(?:^|[;&|(\s])(?:stop-service|restart-service|set-service|"
+            r"register-scheduledtask|unregister-scheduledtask|set-scheduledtask|"
+            r"schtasks\s+/(?:create|delete|change)|"
+            r"launchctl\s+(?:unload|bootout|disable|remove|kill)|"
+            r"systemctl\s+(?:stop|restart|disable|mask)|"
+            r"sc(?:\.exe)?\s+(?:stop|delete|config))(?:\s|$)",
+        ),
+    ),
+    (
+        "registry / system settings change",
+        re.compile(
+            r"(?i)(?:^|[;&|(\s])(?:reg(?:\.exe)?\s+(?:add|delete|import)|"
+            r"(?:set|new|remove)-itemproperty\b[^\n]*(?:hklm:|hkcu:|registry::)|"
+            r"defaults\s+(?:write|delete)\b|"
+            r"systemsetup\s+-set|networksetup\s+-set|"
+            r"netsh\s+(?:advfirewall|interface|winsock)\b|"
+            r"set-netfirewall|new-netfirewall|remove-netfirewall)",
+        ),
+    ),
+    (
+        "power / reboot",
+        re.compile(
+            r"(?i)(?:^|[;&|(\s])(?:shutdown|reboot|halt|poweroff|"
+            r"restart-computer|stop-computer)(?:\s|$)",
+        ),
+    ),
+    (
+        "download and execute",
+        re.compile(
+            r"(?i)(?:(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|"
+            r"(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^\n|]*\|\s*(?:iex|invoke-expression)\b)",
+        ),
+    ),
+    (
+        "credential / secret access",
+        re.compile(
+            r"(?i)(?:~/.ssh/|/\.ssh/|\\\.ssh\\|id_rsa|id_ed25519|"
+            r"security\s+find-(?:generic|internet)-password|"
+            r"login\s*data|cookies\.sqlite|keychain-db|"
+            r"cmdkey\s+/list|vaultcmd|ntds\.dit|/etc/shadow)",
+        ),
+    ),
+]
+
+# Sensitive file patterns blocked by default in `ra pull`
+SENSITIVE_PATH_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("SSH keys/config", re.compile(r"(?i)(?:^|[/\\])\.ssh(?:[/\\]|$)|(?:^|[/\\])id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$")),
+    ("private key / certificate", re.compile(r"(?i)\.(?:pem|key|p12|pfx|jks|kdbx|ppk|ovpn)$")),
+    ("env / secrets file", re.compile(r"(?i)(?:^|[/\\])\.env(?:\.[^/\\]+)?$|\.env$|(?:^|[/\\])(?:credentials|secrets?)\.(?:json|ya?ml|toml|ini|xml)$")),
+    ("browser cookies / passwords", re.compile(r"(?i)(?:^|[/\\])(?:cookies(?:\.sqlite)?|login data|web data|key4\.db|logins\.json|local state)$")),
+    ("OS keychain / credential store", re.compile(r"(?i)(?:keychain-db|\.keychain$|[/\\]microsoft[/\\](?:credentials|protect|vault)|[/\\]etc[/\\]shadow$|ntds\.dit$)")),
+    ("cloud / AI tool credentials", re.compile(r"(?i)(?:^|[/\\])\.(?:aws|kube|docker|gnupg|netrc|npmrc|pypirc)(?:[/\\]|$)")),
+]
+
+# Secret redaction patterns for command output
+PRIVATE_KEY_START_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+PRIVATE_KEY_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+
+REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    # Authorization / Bearer / Basic headers
+    (
+        re.compile(r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token|digest)\s+)[A-Za-z0-9._~+/=-]{8,}"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(?i)\b(private-token|x-api-key|x-auth-token)(\s*[:=]\s*)[A-Za-z0-9._~+/=-]{8,}"),
+        r"\1\2[REDACTED]",
+    ),
+    # JWTs
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+        "[REDACTED_JWT]",
+    ),
+    # Well-known provider token prefixes
+    (
+        re.compile(r"\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,})\b"),
+        "[REDACTED_TOKEN]",
+    ),
+    # Key=value or JSON "key": "value" for obvious secret names
+    (
+        re.compile(
+            r"""(?i)(\b["']?(?:password|passwd|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|session[_-]?id|cookie)["']?\s*[:=]\s*["']?)([^\s"'`,;}\]]{6,})"""
+        ),
+        r"\1[REDACTED]",
+    ),
+]
+
+NOISE_RE = re.compile(
+    r"post-quantum|store now, decrypt later|may need to be upgraded|openssh\.com/pq"
+)
+
+
+def check_cmd(text: str) -> list[str]:
+    hits: list[str] = []
+    for label, pat in RISK_RULES:
+        if pat.search(text):
+            hits.append(label)
+    return hits
+
+
+def check_pull(path: str) -> list[str]:
+    hits: list[str] = []
+    for label, pat in SENSITIVE_PATH_RULES:
+        if pat.search(path):
+            hits.append(label)
+    return hits
+
+
+class LineRedactor:
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self.in_priv_key = False
+
+    def process_line(self, line: str) -> str | None:
+        if NOISE_RE.search(line):
+            return None
+        if not self.enabled:
+            return line
+        if self.in_priv_key:
+            if PRIVATE_KEY_END_RE.search(line):
+                self.in_priv_key = False
+            return ""
+        if PRIVATE_KEY_START_RE.search(line):
+            self.in_priv_key = True
+            return "[REDACTED_PRIVATE_KEY]\n"
+        out = line
+        for pat, repl in REDACT_PATTERNS:
+            out = pat.sub(repl, out)
+        return out
+
+
+def cmd_run(args: list[str]) -> int:
+    timeout_sec = 120
+    max_kb = 1024
+    redact = True
+    log_path: str | None = None
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        elif a == "--timeout" and i + 1 < len(args):
+            timeout_sec = int(args[i + 1])
+            i += 2
+        elif a == "--max-kb" and i + 1 < len(args):
+            max_kb = int(args[i + 1])
+            i += 2
+        elif a == "--no-redact":
+            redact = False
+            i += 1
+        elif a == "--log" and i + 1 < len(args):
+            log_path = args[i + 1]
+            i += 2
+        else:
+            break
+
+    cmd = args[i:]
+    if not cmd:
+        sys.stderr.write("ra-guard run: missing command\n")
+        return 2
+
+    max_bytes = max_kb * 1024 if max_kb > 0 else 0
+    redactor = LineRedactor(enabled=redact)
+    log_f = open(log_path, "ab") if log_path else None
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=sys.stdin.fileno(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+
+    deadline = (time.monotonic() + timeout_sec) if timeout_sec > 0 else None
+    timed_out = False
+    truncated = False
+    emitted = 0
+    buf = b""
+
+    def emit_line(raw_line: bytes) -> None:
+        nonlocal emitted, truncated
+        text = raw_line.decode("utf-8", errors="replace")
+        processed = redactor.process_line(text)
+        if processed is None or processed == "":
+            return
+        data = processed.encode("utf-8")
+        if log_f is not None:
+            log_f.write(data)
+            log_f.flush()
+        if max_bytes > 0:
+            if truncated:
+                return
+            if emitted + len(data) > max_bytes:
+                rem = max_bytes - emitted
+                if rem > 0:
+                    sys.stdout.buffer.write(data[:rem])
+                notice = f"\n[ra: output truncated at {max_kb} KB; full redacted output in log or rerun with --max-output-kb 0]\n".encode("utf-8")
+                sys.stdout.buffer.write(notice)
+                sys.stdout.buffer.flush()
+                truncated = True
+                emitted = max_bytes
+                return
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+        emitted += len(data)
+
+    try:
+        while True:
+            wait = 0.2
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    time.sleep(0.5)
+                    if proc.poll() is None:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    break
+                wait = min(wait, rem)
+
+            r, _, _ = select.select([fd], [], [], wait)
+            if r:
+                try:
+                    chunk = os.read(fd, 16384)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    emit_line(line + b"\n")
+            elif proc.poll() is not None:
+                # Drain any remaining buffered data
+                while True:
+                    try:
+                        chunk = os.read(fd, 16384)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                break
+
+        if buf:
+            emit_line(buf)
+
+        if timed_out:
+            msg = f"\n[ra: command timed out after {timeout_sec}s; rerun with --timeout <sec>]\n".encode("utf-8")
+            sys.stdout.buffer.write(msg)
+            sys.stdout.buffer.flush()
+            if log_f is not None:
+                log_f.write(msg)
+                log_f.flush()
+            proc.wait(timeout=2)
+            return 124
+
+        return proc.wait()
+    finally:
+        if log_f is not None:
+            log_f.close()
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        sys.stderr.write("usage: ra-guard <check-cmd|check-pull|run> ...\n")
+        sys.exit(2)
+    sub = sys.argv[1]
+    if sub == "check-cmd":
+        text = sys.stdin.read()
+        hits = check_cmd(text)
+        if hits:
+            sys.stderr.write(
+                "ra: blocked high-risk command (" + ", ".join(hits) + ").\n"
+                "Confirm with the user first, then rerun with --ack-risk.\n"
+            )
+            sys.exit(5)
+        sys.exit(0)
+    elif sub == "check-pull":
+        if len(sys.argv) < 3:
+            sys.exit(2)
+        hits = check_pull(sys.argv[2])
+        if hits:
+            sys.stderr.write(
+                f"ra: blocked sensitive path '{sys.argv[2]}' (" + ", ".join(hits) + ").\n"
+                "Confirm with the user first, then rerun with --allow-sensitive.\n"
+            )
+            sys.exit(5)
+        sys.exit(0)
+    elif sub == "redact":
+        redactor = LineRedactor(enabled=True)
+        for line in sys.stdin:
+            out = redactor.process_line(line)
+            if out:
+                sys.stdout.write(out)
+        sys.exit(0)
+    elif sub == "run":
+        sys.exit(cmd_run(sys.argv[2:]))
+    else:
+        sys.stderr.write(f"ra-guard: unknown subcommand '{sub}'\n")
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

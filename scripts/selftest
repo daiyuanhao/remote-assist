@@ -17,8 +17,9 @@ t() { local name="$1"; shift; if "$@" >"$W/out" 2>&1; then echo "  ok    $name";
 has() { grep -q -- "$1" "$W/res"; }
 
 echo "lint"
-t "shellcheck" shellcheck -S warning "$ROOT"/scripts/{ra,publish,selftest} "$ROOT"/docs/mac/*.sh
+t "shellcheck" shellcheck -S warning "$ROOT"/scripts/{ra,publish,selftest,setup} "$ROOT"/docs/mac/*.sh
 t "shellcheck diag" shellcheck -s bash -S warning "$ROOT"/scripts/diag/mac/*.sh
+t "python syntax" env PYTHONPYCACHEPREFIX="$W/pycache" python3 -m py_compile "$ROOT"/scripts/ra-dial "$ROOT"/scripts/ra-guard
 t "published scripts are ASCII" bash -c "! LC_ALL=C grep -n '[^[:print:][:space:]]' '$ROOT'/docs/win/*.ps1 '$ROOT'/docs/mac/*.sh"
 if [ -n "$PWSH" ]; then
   cat > "$W/parse.ps1" <<'PS'
@@ -82,6 +83,23 @@ t "later use never shortens an extend" near "$W/home/.remote-assist-until" 18000
 t "extend stops at the hard limit"     bash -c "grep -q 'Reached the hard limit' '$W/res' && grep -q '^hard limit' '$W/res'"
 "$RA" status "$T" >"$W/res" 2>&1
 t "status shows the hard limit"        has "hard limit  : $(date -r "$(cat "$W/rd/cap")" '+%F %H:%M')"
+t "status shows arch and proxy"        bash -c "grep -q '^macOS       : ' '$W/res' && grep -q '^admin group : ' '$W/res' && grep -q '^proxy       : ' '$W/res'"
+
+echo "safety guards (risk gate, redaction, sensitive pull, timeout, truncation)"
+t "blocks high-risk command (exit 5)"  bash -c "'$RA' run $T 'rm -rf /tmp/nonexistent-ra-test' >'$W/res' 2>&1; [ \$? = 5 ] && grep -q -- '--ack-risk' '$W/res'"
+t "allows high-risk with --ack-risk"   bash -c "'$RA' run --ack-risk $T 'echo ok; # rm -rf /tmp/fake' >'$W/res' 2>&1 && grep -qx ok '$W/res'"
+t "blocks sensitive pull (exit 5)"     bash -c "'$RA' pull $T '/tmp/.ssh/id_rsa' '$W/nope' >'$W/res' 2>&1; [ \$? = 5 ] && grep -q -- '--allow-sensitive' '$W/res'"
+echo secret-val > "$W/test.env"
+t "blocks .env pull by default"        bash -c "'$RA' pull $T '$W/test.env' '$W/pulled.env' >'$W/res' 2>&1; [ \$? = 5 ]"
+t "allows .env pull with flag"         "$RA" pull --allow-sensitive "$T" "$W/test.env" "$W/pulled.env"
+"$RA" run "$T" 'echo "Authorization: Bearer supersecrettoken123456"; echo "password=MyRealPass999"; echo "tok=ghp_1234567890abcdefghijklmno"' >"$W/res" 2>&1
+t "redacts secrets in stdout"          bash -c "! grep -qE 'supersecrettoken123456|MyRealPass999|ghp_1234567890' '$W/res' && grep -q '\[REDACTED' '$W/res'"
+t "redacts secrets in session log"     bash -c "log=\$('$RA' log $T | head -1); ! grep -qE 'supersecrettoken123456|MyRealPass999|ghp_1234567890' \"\$log\""
+"$RA" run --raw "$T" 'echo "password=VisibleRawPass123"' >"$W/res" 2>&1
+t "--raw disables redaction"           has 'VisibleRawPass123'
+t "timeout kills hung command (124)"   bash -c "'$RA' run --timeout 1 $T 'sleep 5' >'$W/res' 2>&1; [ \$? = 124 ] && grep -q 'timed out' '$W/res'"
+"$RA" run --max-output-kb 1 "$T" 'python3 -c "print(\"A\" * 3000)"' >"$W/res" 2>&1
+t "truncates oversized stdout"         has 'output truncated at 1 KB'
 echo $(( $(date +%s) - 60 )) > "$W/rd/deadline"; rm -f "$W/home/.remote-assist-until" "$RA_HOME"/beat/*; "$RA" run "$T" true
 t "a deadline already passed is left to auto-off" bash -c "[ ! -e '$W/home/.remote-assist-until' ]"
 echo $(( $(date +%s) + 7200 )) > "$W/rd/deadline"; rm -f "$RA_HOME"/beat/*; "$RA" run "$T" true

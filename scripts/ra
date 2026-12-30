@@ -3,18 +3,25 @@
 # <t> is user@host, optionally ending in :port (a Pinggy address user@xxx.pinggy-free.link:34695).
 #
 #   ra check  <t> [SHA256:fp]   verify the host fingerprint and pin it, test key login, show OS and auto-off
-#   ra run    <t> [command]     run a command or stdin script; PowerShell on Windows, bash on macOS
-#   ra ps     <t> [command]     same, forcing PowerShell (UTF-8 output, any script size)
-#   ra sh     <t> [command]     same, forcing bash
+#   ra run    <t> [opts] [cmd]  run a command or stdin script; PowerShell on Windows, bash on macOS
+#   ra ps     <t> [opts] [cmd]  same, forcing PowerShell (UTF-8 output, any script size)
+#   ra sh     <t> [opts] [cmd]  same, forcing bash
 #   ra diag   <t> [topic]       read-only diagnostic pack (no topic: list them)
 #   ra push   <t> <local> [remote]   copy a file or folder to the remote (default: its home)
-#   ra pull   <t> <remote> [local]   copy from the remote (default: current folder)
+#   ra pull   <t> [opts] <remote> [local]  copy from the remote (default: current folder)
 #   ra shell  <t>               interactive session
-#   ra status <t>               SSH, tunnel and auto-off state on the remote
+#   ra status <t>               OS, arch, proxy, SSH, tunnel and auto-off state on the remote
 #   ra extend <t> [hours]       keep it on for N hours from now even if unused (1-12, default 4)
 #   ra off    <t>               turn Remote Assist off on the remote (connection ends)
 #   ra log    <t>               print the session log path (every run/diag is recorded)
 #   ra forget <t>               drop the pinned host key
+#
+# Safety options (accepted before or after <t>):
+#   --ack-risk                  allow a command flagged as high-risk (exit code 5 without it)
+#   --allow-sensitive           allow `ra pull` on sensitive paths (exit code 5 without it)
+#   --timeout <sec>             command timeout in seconds (default 120, 0 = none)
+#   --max-output-kb <kb>        truncate stdout after N KB (default 1024, 0 = none; full log kept)
+#   --raw                       disable automatic secret redaction on output
 #
 # Auto-off: the remote turns itself off 2 hours after the helper's last command and at its hard
 # limit (12 hours after enable) at the latest. Every command except check/log/forget first tells
@@ -33,12 +40,44 @@ IDLE_MIN=120   # auto-off this long after the last command; the remote caps it a
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DIAG="$SCRIPT_DIR/diag"
 DIAL="$SCRIPT_DIR/ra-dial"
+GUARD="$SCRIPT_DIR/ra-guard"
 KH="$RA_HOME/known_hosts"
-usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
-cmd="${1:-}"; target="${2:-}"
-[ -n "$cmd" ] && [ -n "$target" ] || usage
-shift 2
+cmd="${1:-}"
+[ -n "$cmd" ] || usage
+shift
+
+ACK_RISK=0
+ALLOW_SENSITIVE=0
+CMD_TIMEOUT="${RA_TIMEOUT:-120}"
+MAX_OUTPUT_KB="${RA_MAX_OUTPUT_KB:-1024}"
+REDACT="${RA_REDACT:-1}"
+target=""
+POS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ack-risk) ACK_RISK=1; shift;;
+    --allow-sensitive) ALLOW_SENSITIVE=1; shift;;
+    --raw) REDACT=0; shift;;
+    --timeout)
+      [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]] || { echo "--timeout expects a non-negative integer" >&2; exit 2; }
+      CMD_TIMEOUT="$2"; shift 2;;
+    --max-output-kb)
+      [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]] || { echo "--max-output-kb expects a non-negative integer" >&2; exit 2; }
+      MAX_OUTPUT_KB="$2"; shift 2;;
+    --) shift; POS+=("$@"); break;;
+    -*)
+      # Once target is known and we already have positional args, treat unknown flags as part of command
+      if [ -n "$target" ]; then POS+=("$@"); break; fi
+      echo "unknown option: $1" >&2; exit 2;;
+    *)
+      if [ -z "$target" ]; then target="$1"; else POS+=("$1"); fi
+      shift;;
+  esac
+done
+[ -n "$target" ] || usage
+set -- ${POS[@]+"${POS[@]}"}
 port=22
 if [[ "$target" =~ ^(.+):([0-9]+)$ ]]; then target="${BASH_REMATCH[1]}"; port="${BASH_REMATCH[2]}"; fi
 [[ "$target" == *@* ]] || { echo "target must be user@host[:port]"; exit 2; }
@@ -215,13 +254,24 @@ heartbeat() {
   follow_tunnel "$(printf '%s\n' "$out" | tr -d '\r' | sed -n 's/^tunnel=//p' | head -1)"
 }
 
-# Run $1 (script text) remotely with shell $2 (ps|sh); log script and output.
+# Run $1 (script text) remotely with shell $2 (ps|sh); optional $3="guarded" checks risk.
 run_script() {
-  local body="$1" kind="$2" log out rc
+  local body="$1" kind="$2" mode="${3:-trusted}" log rc tag=""
   need_pin
+  if [ "$mode" = guarded ] && [ "$ACK_RISK" = 0 ] && [ -x "$GUARD" ]; then
+    printf '%s\n' "$body" | "$GUARD" check-cmd || return $?
+  fi
+  [ "$ACK_RISK" = 1 ] && tag=" [ack-risk]"
   clean_stale_ctl
   log=$(logfile)
-  { echo ""; echo "=== $(date '+%F %T') $kind $target:$port"; echo "$body"; echo "--- output"; } >> "$log"
+  {
+    echo ""
+    echo "=== $(date '+%F %T') $kind $target:$port$tag"
+    if [ "$REDACT" = 1 ] && [ -x "$GUARD" ]; then printf '%s\n' "$body" | "$GUARD" redact; else printf '%s\n' "$body"; fi
+    echo "--- output"
+  } >> "$log"
+  local gargs=(run --timeout "$CMD_TIMEOUT" --max-kb "$MAX_OUTPUT_KB" --log "$log")
+  [ "$REDACT" = 0 ] && gargs+=(--no-redact)
   if [ "$kind" = ps ]; then
     body="[Console]::OutputEncoding=[Text.Encoding]::UTF8; \$ProgressPreference='SilentlyContinue'; \$ErrorActionPreference='Continue'
 $body"
@@ -229,19 +279,34 @@ $body"
       # cmd.exe (the default OpenSSH shell) caps a command line at 8191 chars;
       # base64 UTF-16 grows ~2.7x, so only small scripts go inline.
       local enc; enc=$(printf '%s' "$body" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
-      "${SSH[@]}" "$target" "powershell -NoProfile -NonInteractive -EncodedCommand $enc" 2>&1 | quiet | tee -a "$log"
-      rc=${PIPESTATUS[0]}
+      if [ -x "$GUARD" ]; then
+        "$GUARD" "${gargs[@]}" -- "${SSH[@]}" "$target" "powershell -NoProfile -NonInteractive -EncodedCommand $enc"
+        rc=$?
+      else
+        "${SSH[@]}" "$target" "powershell -NoProfile -NonInteractive -EncodedCommand $enc" 2>&1 | quiet | tee -a "$log"
+        rc=${PIPESTATUS[0]}
+      fi
     else
       # Larger scripts: upload as UTF-8 with BOM (so PowerShell 5.1 reads it as UTF-8), run, delete.
       local tmp name; tmp=$(mktemp -t ra); name="ra-$$-$RANDOM.ps1"
       { printf '\xef\xbb\xbf'; printf '%s\n' "$body"; } > "$tmp"
       "${SCP[@]}" -q "$tmp" "$target:$name" 2>&1 | quiet; rm -f "$tmp"
-      "${SSH[@]}" "$target" "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $name & del $name" 2>&1 | quiet | tee -a "$log"
-      rc=${PIPESTATUS[0]}
+      if [ -x "$GUARD" ]; then
+        "$GUARD" "${gargs[@]}" -- "${SSH[@]}" "$target" "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $name & del $name"
+        rc=$?
+      else
+        "${SSH[@]}" "$target" "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $name & del $name" 2>&1 | quiet | tee -a "$log"
+        rc=${PIPESTATUS[0]}
+      fi
     fi
   else
-    printf '%s\n' "$body" | "${SSH[@]}" "$target" 'bash -s' 2>&1 | quiet | tee -a "$log"
-    rc=${PIPESTATUS[1]}
+    if [ -x "$GUARD" ]; then
+      printf '%s\n' "$body" | "$GUARD" "${gargs[@]}" -- "${SSH[@]}" "$target" 'bash -s'
+      rc=$?
+    else
+      printf '%s\n' "$body" | "${SSH[@]}" "$target" 'bash -s' 2>&1 | quiet | tee -a "$log"
+      rc=${PIPESTATUS[1]}
+    fi
   fi
   echo "--- exit $rc" >> "$log"
   return "$rc"
@@ -279,9 +344,9 @@ case "$cmd" in
       *) echo "unreachable: $out"; exit 1;;
     esac
     exec "$0" status "$target:$port";;
-  run) need_pin; k=$(kind_for) || exit 1; run_script "$(script_text "$@")" "$k";;
-  ps)  run_script "$(script_text "$@")" ps;;
-  sh)  run_script "$(script_text "$@")" sh;;
+  run) need_pin; k=$(kind_for) || exit 1; run_script "$(script_text "$@")" "$k" guarded;;
+  ps)  run_script "$(script_text "$@")" ps guarded;;
+  sh)  run_script "$(script_text "$@")" sh guarded;;
   diag)
     need_pin; k=$(kind_for) || exit 1; d="$DIAG/$( [ "$k" = ps ] && echo win || echo mac )"; ext=$( [ "$k" = ps ] && echo ps1 || echo sh )
     topic="${1:-}"
@@ -298,24 +363,36 @@ case "$cmd" in
     "${SCP[@]}" "$1" "$target:${2:-.}" 2>&1 | quiet; rc=${PIPESTATUS[0]}
     echo "=== $(date '+%F %T') push $1 -> ${2:-~} (exit $rc)" >> "$(logfile)"; exit "$rc";;
   pull)
-    need_pin; [ $# -ge 1 ] || usage; clean_stale_ctl
+    need_pin; [ $# -ge 1 ] || usage
+    if [ "$ALLOW_SENSITIVE" = 0 ] && [ -x "$GUARD" ]; then
+      "$GUARD" check-pull "$1" || exit $?
+    fi
+    clean_stale_ctl
     "${SCP[@]}" "$target:$1" "${2:-.}" 2>&1 | quiet; rc=${PIPESTATUS[0]}
-    echo "=== $(date '+%F %T') pull $1 -> ${2:-.} (exit $rc)" >> "$(logfile)"; exit "$rc";;
+    tag=""; [ "$ALLOW_SENSITIVE" = 1 ] && tag=" [allow-sensitive]"
+    echo "=== $(date '+%F %T') pull $1 -> ${2:-.}$tag (exit $rc)" >> "$(logfile)"; exit "$rc";;
   shell)
     need_pin; clean_stale_ctl; exec ssh -t -p "$port" "${OPTS[@]/BatchMode=yes/BatchMode=no}" "$target";;
   status)
     need_pin
     if [ "$(os_of)" = Windows ]; then
-      run_script '$s = Get-Service sshd; $t = Get-ScheduledTask RemoteAssist-AutoOff -ErrorAction SilentlyContinue
+      run_script '$os = Get-CimInstance Win32_OperatingSystem
+$arch = if ([Environment]::Is64BitOperatingSystem) { "64-bit" } else { "32-bit" }
+$px = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue)
+$proxy = if ($px -and $px.ProxyEnable -eq 1) { "on (" + $px.ProxyServer + ")" } else { "off" }
+$s = Get-Service sshd; $t = Get-ScheduledTask RemoteAssist-AutoOff -ErrorAction SilentlyContinue
 $d = Join-Path $env:ProgramData "ssh\remote-assist-deadline.txt"
+"OS          : " + $os.Caption.Trim() + " (" + $os.Version + ", " + $arch + ")"
+"PowerShell  : " + $PSVersionTable.PSVersion.ToString()
+"elevated    : " + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+"proxy       : " + $proxy
 "sshd        : " + $s.Status + " / " + $s.StartType
 $c = Join-Path $env:ProgramData "ssh\remote-assist-cap.txt"
 if ($t -and (Test-Path $d)) { $at = [datetime](Get-Content $d); "auto off at : " + $at.ToString("yyyy-MM-dd HH:mm") + "  (in " + [int]($at - (Get-Date)).TotalMinutes + " min; each ra command moves it to 2 h from then)" }
 elseif ($t) { "auto off at : " + $t.Triggers[0].StartBoundary } else { "auto off at : NOT SCHEDULED" }
 if ($t -and (Test-Path $c)) { "hard limit  : " + ([datetime](Get-Content $c)).ToString("yyyy-MM-dd HH:mm") } elseif ($t) { "hard limit  : = auto off (older enable script: ra cannot move it)" }
 $tun = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq "ssh.exe" -and $_.CommandLine -match "a\.pinggy\.io" }).Count
-"tunnel      : " + $(if ($tun) { "running" } else { "no" })
-"elevated    : " + ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)' ps
+"tunnel      : " + $(if ($tun) { "running" } else { "no" })' ps
     else
       run_script 'D="${RA_REMOTE_DIR:-/Library/Application Support/RemoteAssist}"
 dl=$(cat "$D/deadline" 2>/dev/null); cap=$(cat "$D/cap" 2>/dev/null)
@@ -324,12 +401,16 @@ u=$(head -c 11 ~/.remote-assist-until 2>/dev/null | tr -dc 0-9)
 [ -n "$cap" ] && [ -n "$dl" ] && [ "$dl" -gt "$cap" ] && dl=$cap
 u=$(head -c 11 ~/.remote-assist-off 2>/dev/null | tr -dc 0-9)
 [ -n "$u" ] && [ -n "$dl" ] && [ "$u" -lt "$dl" ] && dl=$u
+cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null)
+echo "macOS       : $(sw_vers -productVersion) ($(uname -m)${cpu:+ / $cpu})"
+adm=$(id -Gn 2>/dev/null | grep -qw admin && echo yes || echo no); echo "admin group : $adm"
+px=$(scutil --proxy 2>/dev/null | awk "/(HTTP|HTTPS|SOCKS)Enable : 1/{on=1} END{print on?\"on\":\"off\"}")
+echo "proxy       : $px"
 if [ -n "$dl" ]; then echo "auto off at : $(date -r "$dl" "+%F %H:%M")  (in $(( (dl - $(date +%s)) / 60 )) min; each ra command moves it to 2 h from then)"; else echo "auto off at : NOT SCHEDULED (old enable script?)"; fi
 if [ -n "$cap" ]; then echo "hard limit  : $(date -r "$cap" "+%F %H:%M")"; elif [ -n "$dl" ]; then echo "hard limit  : = auto off (older enable script: ra cannot move it)"; fi
 w=$(sed -n "s/was_on=//p" "$D/state" 2>/dev/null)
 if [ "$w" = 1 ]; then w="yes (stays on after off)"; elif [ "$w" = 0 ]; then w=no; else w=unknown; fi; echo "SSH on before: $w"
-echo "tunnel      : $(pgrep -f tcp@a.pinggy.io >/dev/null && echo running || echo no)"
-echo "macOS       : $(sw_vers -productVersion)"' sh
+echo "tunnel      : $(pgrep -f tcp@a.pinggy.io >/dev/null && echo running || echo no)"' sh
     fi;;
   extend)
     # Keep it on for N hours from now even if no command runs (a long wait, an overnight update).
